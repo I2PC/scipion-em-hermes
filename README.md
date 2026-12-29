@@ -27,7 +27,41 @@ speed of the dose analysis comes from, so it is not offered as a choice.
 needs Python >= 3.10, which is also why the plugin requires it. The Scipion
 image handler remains reachable with `--reader imagehandler` on the program
 directly, as a reference when comparing the two back-ends — not as a supported
-setting of the protocol.
+setting of the protocol. It is the one part of hermes that does need the
+framework, so it only works when the programs run inside Scipion (see below).
+
+### The environment of the programs
+
+The scripts of `hermes/bin`, which are the ones that read pixels, run with an
+interpreter of their own rather than with the one of Scipion:
+
+```bash
+python -m hermes.envsetup             # jax for the GPUs this machine has
+python -m hermes.envsetup --cpu       # jax, the cpu build
+python -m hermes.envsetup --no-jax    # numpy only
+python -m hermes.envsetup --report    # ask what is used, install nothing
+```
+
+The reason is jax. It is the library that makes the gain estimation fast on a
+GPU, and the builds that drive a CUDA version want a numpy that Scipion is not
+pinned to. Installing it into Scipion therefore replaces the numpy Scipion was
+built with, and a matplotlib compiled against the previous one stops importing:
+the whole installation goes down, to gain a quality control protocol. So jax
+lives in an environment of its own, under `software/em/hermes/venv`, and the
+programs are launched with its interpreter.
+
+None of this is required. Without the environment the programs run with the
+interpreter of Scipion and the gain is estimated with numpy on the cpu, which is
+the ordinary way to run where there is no GPU; the two back-ends agree down to
+the rounding of a float32. `HERMES_VENV` and `HERMES_PYTHON` say where the
+environment is and which interpreter to use, in that order.
+
+The environment reaches the plugin through a single `.pth` file pointing at the
+source the protocols run from, so the two halves of a protocol always execute
+the same code. A `.pth` and not `PYTHONPATH` because a `.pth` is searched after
+the packages of the environment itself: the numpy of the environment wins, which
+is the point, whereas `PYTHONPATH` is searched first and would let the numpy of
+Scipion shadow the one jax was installed against.
 
 ## Protocols
 
@@ -56,6 +90,38 @@ frame. Grow it until the memory of the frames in flight (**Memory per batch**)
 fills, or until the analysis of a batch takes longer than you want to wait in
 streaming.
 
+### Movie gain estimation
+
+*Movies > hermes - movie gain*
+
+Re-derives the gain of the detector from the movies themselves, and gives it
+back to the movies. The assumption is that a detector multiplies each pixel by a
+factor that does not change from frame to frame, so the distribution of the
+values of a column — or of a row — through all the frames is a smoothed version
+of the distribution of the pixel factors; the smoothing that makes the result
+smoothest, measured as total variation, is the gain. Nothing is calibrated
+against a reference image, and no prior gain is needed.
+
+`estimatedGains` holds one image per estimated movie, `residualGains` the
+deviation of every movie from the gain of the run, and `outputMovies` carries the
+final gain in its metadata so downstream protocols apply it. **Movies per gain**
+(**movieStep**) estimates only every n-th movie, as the Xmipp protocol does: the
+gain of a detector does not drift within a session, and reading frames is the
+cost.
+
+With an external gain supplied, **estimate orientation** searches the eight
+rotations and mirrors of that gain against the estimated one and takes the one
+that correlates — a gain mounted in a different orientation than the metadata
+says is common, and correlating negatively means it is inverted. **Normalise**
+scales the result to mean 1, which is what Scipion expects of a gain.
+
+The numerical core is `hermes/gaincore.py`, a transcription of the Xmipp
+`movie_estimate_gain` that is tested against a loop-by-loop reading of the C++.
+It runs on jax — on the GPU when the protocol has one, see **Use GPU** and **GPU
+devices** — and on numpy when jax is not in the environment of the programs.
+Which of the two was used, and on which device, is recorded per movie in the json
+of the result and shown in the summary.
+
 ## How a run directory is laid out
 
 ```
@@ -65,13 +131,22 @@ extra/
 │   └── movie_000002.json
 ├── dose_analysis_plot.png
 ├── dose_analysis_diff_plot.png
+├── gains/                      one gain and one json per estimated movie
+│   ├── movie_000001_gain.mrc
+│   └── movie_000001_gain.json
+├── residualGains/              deviation of each movie from the gain of the run
+├── setup/                      the gain of the run: one estimate, the oriented
+│   └── gainSetup.json          gain, the final gain and how they were obtained
+├── gain_analysis_plot.png
 └── WARNING.TXT                 persistent dose anomalies, one line per window
 ```
 
 The json per movie is the contract between the two halves of the protocol. A
 movie that already has its file is not measured again, which is what makes
 Continue restart the analysis exactly where it stopped; the files are written
-atomically so an interrupted batch cannot leave a half-trusted result.
+atomically so an interrupted batch cannot leave a half-trusted result. The gain
+is written before its json, so a json is only ever found next to a complete
+image — a result without its image is discarded and estimated again.
 
 ## Design notes
 
@@ -84,6 +159,18 @@ atomically so an interrupted batch cannot leave a half-trusted result.
   in a single thread, collects the results of whatever finished and publishes
   the decisions. The reference dose and the sliding window are therefore
   updated in one place, in movie order.
+* **Two interpreters, one code.** The protocols run inside Scipion and the
+  programs run in the environment of `envsetup`, because the numpy jax needs and
+  the numpy Scipion is pinned to do not fit in one site-packages. What passes
+  between them is a manifest in and a json out, and the plugin is arranged so
+  that neither side can notice: the numerical modules import numpy and nothing
+  else, and the framework import of the package is optional.
+* **The GPU is an opportunity, never a requirement.** The protocol asks the
+  executor for a device with `%(GPU)s` and the program sets
+  `CUDA_VISIBLE_DEVICES` from it before importing jax — pyworkflow never does
+  that for a plugin. Without a device, without jax or without a machine that has
+  either, the same code runs on numpy and the result is the same to the rounding
+  of a float32; only the time changes.
 * **vitrio, used the way it is meant to be used.** One loader per process with
   a reader cache the size of the batch (opening a stack costs more than reading
   a frame from it), the frames of the whole batch in a single
@@ -97,8 +184,12 @@ atomically so an interrupted batch cannot leave a half-trusted result.
 ```
 hermes/
 ├── bin/hermes_dose_analysis.py   the program: a batch of movies in, one json per movie out
+├── bin/hermes_movie_gain.py      the program: a batch of movies in, one gain per movie out
+├── gaincore.py                   the arithmetic of the gain, no IO, unit tested
+├── dosestats.py                  the arithmetic of the dose, no IO, unit tested
 ├── readers.py                    vitrio and image handler back-ends, one interface
-├── dosestats.py                  the arithmetic, no IO, unit tested
+├── imageio.py                    mrc in and out, written atomically
+├── envsetup.py                   creates the environment the programs run in
 ├── plots.py                      diagnostic plots
 ├── protocols/                    the protocols
 ├── viewers/                      the viewers

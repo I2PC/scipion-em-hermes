@@ -10,10 +10,15 @@
 # ******************************************************************************
 """ Frame readers used by the hermes binaries.
 
- Both back-ends answer the same question - "give me the mean pixel value of
- these frames of these movies" - and differ only in how they get there:
+ Both back-ends answer the same two questions, and differ only in how they get
+ there:
 
-     VitrioFrameReader      one asynchronous batch for the whole call
+     readMeans(requests)    the mean pixel value of some frames of many movies
+     iterFrames(path, ...)  the pixels of some frames of one movie
+
+ and in how many of them they can ask at once:
+
+     VitrioFrameReader        one asynchronous batch for the whole call
      ImageHandlerFrameReader  reference implementation, one frame per call
 
  Reading three frames out of a movie is a handful of kilobytes of useful data
@@ -25,6 +30,7 @@
 """
 import logging
 import os
+import sys
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Hashable, List, Tuple
@@ -32,8 +38,8 @@ from typing import Hashable, List, Tuple
 import numpy as np
 
 from .constants import (DEFAULT_EER_FRAMES, DEFAULT_MEMORY_BUDGET_MB,
-                        DEFAULT_WORKERS, READERS, READER_IMAGE_HANDLER,
-                        READER_VITRIO)
+                        DEFAULT_WORKERS, HERMES_PYTHON, READERS,
+                        READER_IMAGE_HANDLER, READER_VITRIO)
 
 logger = logging.getLogger('hermes')
 
@@ -111,6 +117,17 @@ class VitrioFrameReader:
 
         return self._frameCount(descriptor)
 
+    def imageShape(self, path):
+        """ (rows, columns) of one frame, from the header only.
+
+        The gain program asks for it before reading anything: whether the frames
+        it is about to sample fit in memory is a question of bytes, and the
+        answer decides if the movie is read once or once per iteration.
+        """
+        _, readers = self._getLoader(isEer(path))
+
+        return tuple(self._query(path, readers).extents[-2:])
+
     def readMeans(self, requests):
         """ {request.key: FrameMeans} for every request. """
         results = {}
@@ -122,6 +139,40 @@ class VitrioFrameReader:
                 results.update(self._readGroup(group, eer))
 
         return results
+
+    def iterFrames(self, path, frames):
+        """ (1-based frame numbers, buffer) of ONE movie, chunk by chunk.
+
+        The gain estimation needs the pixels and not the means, and it needs them
+        of one movie at a time: the estimation of a gain is not something two
+        movies share. So this is the other shape of the same reading - a few
+        consecutive frames of a stack, which is the cheapest thing a file can be
+        asked for, yielded as soon as it is on memory so that the caller can
+        reduce it and let the buffer go instead of holding a whole movie.
+        """
+        loader, readers = self._getLoader(isEer(path))
+        descriptor = self._query(path, readers)
+        core = tuple(descriptor.extents[-2:])
+        available = self._frameCount(descriptor)
+        wanted = [f for f in frames if 1 <= f <= available]
+
+        if not wanted:
+            raise ValueError('None of the requested frames exists, the movie '
+                             'has %d frame(s).' % available)
+
+        framesPerChunk = max(1, self.memoryBudget //
+                             (core[0] * core[1] * self.BYTES_PER_PIXEL))
+
+        for start in range(0, len(wanted), framesPerChunk):
+            chunk = wanted[start:start + framesPerChunk]
+            buffer = np.empty((len(chunk),) + core, dtype=self.DEST_DTYPE)
+            locations = [self._vio.ImageLocation(path, frame - 1)
+                         for frame in chunk]
+            # Sequential on purpose: these are neighbours in the same file, and
+            # one call that takes them all is what a stack is read with.
+            self._vio.read_batch_async(loader, buffer, locations).get()
+
+            yield chunk, buffer
 
     # -------------------------------------------------------------- internals
     def _getExecutor(self):
@@ -321,7 +372,18 @@ class ImageHandlerFrameReader:
     name = READER_IMAGE_HANDLER
 
     def __init__(self, eerFrames=DEFAULT_EER_FRAMES, **kwargs):
-        from pwem.emlib.image import ImageHandler
+        try:
+            from pwem.emlib.image import ImageHandler
+        except ImportError as ex:
+            # the environment of the programs holds the numerical libraries and
+            # deliberately not the framework, so this reader is only reachable
+            # when the programs run inside Scipion
+            raise ImportError(
+                'the "%s" reader needs the Scipion framework, which %s does not '
+                'have (%s). Either install vitrio there with "python -m '
+                'hermes.envsetup", or let the programs run with the interpreter '
+                'of Scipion by leaving %s empty.'
+                % (READER_IMAGE_HANDLER, sys.executable, ex, HERMES_PYTHON)) from ex
 
         self.eerFrames = int(eerFrames)
         self._ih = ImageHandler()
@@ -359,6 +421,20 @@ class ImageHandlerFrameReader:
                 logger.error('Cannot read %s -> %s', request.path, e)
 
         return results
+
+    def iterFrames(self, path, frames):
+        """ One frame per read, which is all this back-end knows how to do. """
+        available = self.numberOfFrames(path)
+        wanted = [f for f in frames if 1 <= f <= available]
+
+        if not wanted:
+            raise ValueError('None of the requested frames exists, the movie '
+                             'has %d frame(s).' % available)
+
+        for frame in wanted:
+            data = self._ih.read(self._location(path, frame)).getData()
+
+            yield [frame], np.asarray(data, dtype=np.float32)[np.newaxis]
 
 
 def createReader(name=READER_VITRIO, **kwargs):

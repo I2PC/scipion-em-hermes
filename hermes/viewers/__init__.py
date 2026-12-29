@@ -10,3 +10,4 @@
 # ******************************************************************************
 
 from .viewer_dose_analysis import HermesMovieDoseAnalysisViewer
+from .viewer_movie_gain import HermesMovieGainViewer

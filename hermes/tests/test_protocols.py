@@ -24,10 +24,19 @@ import tempfile
 import unittest
 
 try:
+    import pyworkflow as pw
     from pyworkflow.tests import BaseTest, setupTestProject
     from pwem.protocols import ProtImportMovies
 except ImportError:  # pragma: no cover - outside a Scipion installation
     raise unittest.SkipTest('the protocol tests need a Scipion installation')
+
+if pw.Config.getDomain() is None:
+    # A project asks its domain which objects and protocols exist, and without
+    # one it cannot even be created. The Scipion command line configures the
+    # domain from the installation; a plugin run straight through pytest has
+    # none, so here is the one this deployment uses anyway - SCIPION_DOMAIN in
+    # scipion.conf says pwem, and pwem is what defines SetOfMovies.
+    pw.Config.setDomain('pwem')
 
 from ..constants import ATTR_MEAN_DOSE
 from ..protocols import HermesProtMovieDoseAnalysis
@@ -52,17 +61,17 @@ class TestMovieDoseAnalysis(BaseTest):
 
         setupTestProject(cls)
 
+        # The names of the import protocol move between Scipion versions and
+        # newProtocol() says nothing about a keyword it does not know, so a stale
+        # one leaves the parameter silently at its default. filesPattern is the
+        # one that matters here: without it the protocol tries to import the
+        # folder itself and fails validation.
         cls.protImport = cls.newProtocol(
             ProtImportMovies,
             filesPath=cls.movieDir,
-            importPattern='movie_*.mrcs',
-            importAndProcess='AndStacks',
-            numberOfFrames=N_FRAMES,
+            filesPattern='movie_*.mrcs',
             doseInitial=0.0,
             dosePerFrame=1.0,
-            alignedMode='Optics',
-            magnificationRefFrom='Dose',
-            binning=1,
             samplingRate=PIXEL_SIZE)
         cls.launchProtocol(cls.protImport)
 

@@ -73,6 +73,42 @@ def plotDoseAnalysis(filename, doseValues, medianGlobal=None, lower=None,
     return _saveFigure(figure, filename)
 
 
+def plotGainDispersion(filename, movieIds, stdValues, residualIds=None,
+                       residualStd=None):
+    """ How much the estimated gains vary from pixel to pixel, movie by movie.
+
+    A gain image is a pattern, and its standard deviation says how strong the
+    pattern is: a curve that jumps is a detector (or a specimen) that changed
+    during the acquisition. The residual, when there is one, is drawn on the same
+    axes because the question they answer together is "how much of this pattern
+    did the gain reference in use fail to take away".
+    """
+    if not len(movieIds):
+        return None
+
+    figure = Figure(figsize=(7, 4))
+    ax = figure.add_subplot(111)
+    ax.grid(True)
+    ax.set_xlabel('Movies ID')
+    ax.set_ylabel('Standard deviation of the gain image')
+    ax.set_title('Gain dispersion along the acquisition')
+
+    ax.scatter(movieIds, stdValues, s=14, zorder=3, label='estimated gain')
+
+    if residualIds and residualStd:
+        ax.scatter(residualIds, residualStd, s=14, marker='x', zorder=3,
+                   label='residual gain')
+        ax.legend(fontsize='small')
+
+    if len(stdValues) > 1:
+        import numpy as np
+
+        ax.axhline(y=float(np.median(stdValues)), linestyle='-.', color='r',
+                   label='median')
+
+    return _saveFigure(figure, filename)
+
+
 def plotDoseAnalysisDiff(filename, differences, percentageThreshold=5,
                          movieIds=None):
     """ Percentage difference of every movie against the reference dose. """

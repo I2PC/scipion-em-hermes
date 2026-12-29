@@ -11,3 +11,27 @@
 * Batched, asynchronous frame reading with vitrio (hermes.readers), a declared
   dependency of the plugin; the image handler is kept as a developer reference.
 * Viewer of the accepted/discarded movies and of the dose plots.
+* Movie gain protocol (HermesProtMovieGain): re-derives the detector gain from
+  the movies themselves (the algorithm of xmipp's movie_estimate_gain, in
+  python), finds the orientation of an external gain reference, and measures the
+  residual gain left by a correction. The estimation, the orientation search and
+  the normalization run in hermes/bin/hermes_movie_gain.py through runJob, never
+  in a step.
+* The numerical core of the gain estimation (hermes.gaincore) runs on jax when a
+  GPU is available and on numpy when it is not, and reports which device was used
+  in the result of every movie. The protocol carries the GPU parameters of Scipion
+  (useGpu / gpuList) and passes the assigned card to the program through the
+  %(GPU)s placeholder of its command line; the program sets CUDA_VISIBLE_DEVICES
+  from it before importing jax, which is what makes the card selection reach a
+  python program. Without a GPU, without jax or without either, the same code
+  runs on numpy and gives the same result.
+* The programs of hermes/bin run in an environment of their own, created with
+  "python -m hermes.envsetup" and found by the plugin on its own (HERMES_VENV,
+  HERMES_PYTHON to say otherwise). jax needs a numpy Scipion is not pinned to and
+  installing it into Scipion replaces the one Scipion was built with, so jax goes
+  in the environment of the programs and is not a dependency of the plugin. The
+  environment is linked to the source of the plugin with a .pth, and the
+  framework import of the package is optional, so both halves execute the same
+  code. Without the environment the programs run with the interpreter of Scipion.
+* Viewer of the estimated / oriented / residual gains and of the gain dispersion
+  plot.

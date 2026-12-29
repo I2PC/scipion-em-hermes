@@ -1,3 +1,15 @@
 numpy
 matplotlib
 vitrio>=0.3
+mrcfile
+# Dependencies of the plugin. They end up installed twice, on purpose: here, so
+# the protocols can run inside Scipion, and in the environment of the programs
+# ("python -m hermes.envsetup"), which is where the scripts of hermes/bin really
+# read the pixels.
+#
+# jax is deliberately not listed. The builds that talk to a CUDA driver need a
+# numpy that Scipion is not pinned to, and letting pip resolve it here replaces
+# the numpy of Scipion: a matplotlib compiled against the previous one stops
+# importing and takes the whole installation down with it. envsetup installs jax
+# in the environment of the programs, where having its own numpy is the point.
+# Without that environment the gain estimation still runs, on cpu, with numpy.

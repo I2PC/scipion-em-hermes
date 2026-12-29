@@ -11,14 +11,20 @@
 """ Constants shared by the hermes protocols and by the binaries in hermes/bin.
 
 hermes is a pure Python plugin: its "binaries" are python scripts that live
-next to this file and are launched with the Scipion interpreter.
+next to this file. They are launched with the interpreter of the hermes
+environment, not with the one of Scipion - see hermes/envsetup.py for why the
+two are kept apart.
 """
 import os
 
 # ---------------------------------------------------------------------------
 # Plugin configuration variables
 # ---------------------------------------------------------------------------
-HERMES_HOME = 'HERMES_HOME'
+#: python environment holding the numerical dependencies (jax, vitrio, ...),
+#: created with "python -m hermes.envsetup"
+HERMES_VENV = 'HERMES_VENV'
+#: interpreter used to launch the scripts of hermes/bin
+HERMES_PYTHON = 'HERMES_PYTHON'
 
 # ---------------------------------------------------------------------------
 # IO back-ends available to the binaries
@@ -39,6 +45,16 @@ DEFAULT_PERCENTAGE_THRESHOLD = 5.0
 DEFAULT_N_SAMPLES = 20
 DEFAULT_WINDOW = 50
 DEFAULT_PERCENTAGE_WINDOW = 30.0
+
+# ---------------------------------------------------------------------------
+# Defaults of the gain estimation
+# ---------------------------------------------------------------------------
+DEFAULT_FRAME_STEP = 5           # frames of the movie that take part
+DEFAULT_MOVIE_STEP = 250         # movies of the set that take part
+DEFAULT_GAIN_BATCH_SIZE = 4      # movies per call of the gain program
+DEFAULT_MAX_SIGMA = 3.0          # widest histogram smoothing tried
+DEFAULT_SIGMA_STEP = 0.5         # step between the sigmas of the search
+DEFAULT_GAIN_ITERATIONS = 1      # correction, apply, correct again
 
 # ---------------------------------------------------------------------------
 # Results of the dose analysis binary (relative to the protocol extra dir)
@@ -64,6 +80,34 @@ ATTR_USING_EXPERIMENTAL = '_USING_EXPERIMENTAL_DOSE'
 
 DOSE_PLOT = 'dose_analysis_plot.png'
 DOSE_DIFF_PLOT = 'dose_analysis_diff_plot.png'
+
+# ---------------------------------------------------------------------------
+# Results of the movie gain binary (relative to the protocol extra dir)
+# ---------------------------------------------------------------------------
+GAIN_DIR = 'gains'
+#: the residual is the same measurement done with a gain already applied, so it
+#: lives in a directory of its own and keeps the file names of the estimation.
+RESIDUAL_DIR = 'residualGains'
+GAIN_FILE_PATTERN = 'movie_%06d_gain.mrc'
+GAIN_STATS_PATTERN = 'movie_%06d_gain.json'
+#: the external gain after the orientation search, and the gain that ends up
+#: associated with the output movies (one of the two above, maybe normalized).
+ORIENTED_GAIN_FILE = 'orientedGain.mrc'
+FINAL_GAIN_FILE = 'finalGain.mrc'
+#: what the program decided about the external gain, written by the prepare step
+#: and read by the protocol: source, correlation, rotations, mirror, inversion.
+GAIN_SETUP_FILE = 'gainSetup.json'
+GAIN_PLOT = 'gain_analysis_plot.png'
+
+# ---------------------------------------------------------------------------
+# Metadata added to the output gains (same labels as the xmipp protocol, so
+# existing viewers, reports and star conversions keep working)
+# ---------------------------------------------------------------------------
+ATTR_GAIN_MEAN = '_GAIN_MEAN'
+ATTR_GAIN_STD = '_GAIN_STD'
+ATTR_GAIN_MIN = '_GAIN_MIN'
+ATTR_GAIN_MAX = '_GAIN_MAX'
+ATTR_GAIN_BACKEND = '_GAIN_BACKEND'
 
 
 def doseResultPath(*paths):
