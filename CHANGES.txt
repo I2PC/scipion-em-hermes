@@ -1,0 +1,13 @@
+== 0.1.0 ==
+
+* First version of the hermes plugin: pure python, its programs are python
+  scripts shipped in hermes/bin and launched with runJob, so no protocol step
+  ever reads a pixel.
+* Movie dose analysis protocol (HermesProtMovieDoseAnalysis): estimates the
+  dose per A2 of every movie from a few of its frames, compares it with a
+  global reference dose and splits the movies into accepted and discarded
+  sets. Streaming, and the movies are measured in batches of a user given
+  size, one call of the program per batch.
+* Batched, asynchronous frame reading with vitrio (hermes.readers), a declared
+  dependency of the plugin; the image handler is kept as a developer reference.
+* Viewer of the accepted/discarded movies and of the dose plots.

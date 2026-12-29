@@ -1,0 +1,6 @@
+include requirements.txt
+include CHANGES.txt
+include README.md
+recursive-include hermes *.py
+recursive-include hermes *.conf
+recursive-include hermes *.png

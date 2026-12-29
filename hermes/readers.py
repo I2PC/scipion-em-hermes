@@ -1,0 +1,371 @@
+# ******************************************************************************
+# *
+# * Authors:     Carlos Oscar Sorzano (coss@cnb.csic.es)
+# *
+# * GNU General Public License v3 (GPLv3)
+# *
+# *  All comments concerning this program package may be sent to the
+# *  e-mail address 'scipion@cnb.csic.es'
+# *
+# ******************************************************************************
+""" Frame readers used by the hermes binaries.
+
+ Both back-ends answer the same question - "give me the mean pixel value of
+ these frames of these movies" - and differ only in how they get there:
+
+     VitrioFrameReader      one asynchronous batch for the whole call
+     ImageHandlerFrameReader  reference implementation, one frame per call
+
+ Reading three frames out of a movie is a handful of kilobytes of useful data
+ and a lot of wasted seeking, so the back-ends are the whole difference between
+ a fast and a slow dose analysis. vitrio reads a batch of frames from many
+ files in one call (io_uring on Linux when available, a reader cache so a stack
+ is opened once) and keeps the next batch in flight while the current one is
+ reduced, which is why it is the default.
+"""
+import logging
+import os
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from typing import Hashable, List, Tuple
+
+import numpy as np
+
+from .constants import (DEFAULT_EER_FRAMES, DEFAULT_MEMORY_BUDGET_MB,
+                        DEFAULT_WORKERS, READERS, READER_IMAGE_HANDLER,
+                        READER_VITRIO)
+
+logger = logging.getLogger('hermes')
+
+EER_EXTENSIONS = ('.eer',)
+
+
+def isEer(path):
+    """ EER files store electron events and must be counted into frames
+    before they can be read as a movie.
+    """
+    return os.path.splitext(str(path))[1].lower() in EER_EXTENSIONS
+
+
+@dataclass(frozen=True)
+class FrameRequest:
+    """ The frames of one movie we want the mean of.
+
+    `frames` are 1-based, the way Scipion and RELION count movie frames.
+    `key` is whatever the caller wants the answer indexed by (a movie id).
+    """
+    key: Hashable
+    path: str
+    frames: Tuple[int, ...]
+
+
+@dataclass
+class FrameMeans:
+    """ Per frame mean of one movie, or the reason it could not be read. """
+    frames: Tuple[int, ...] = ()
+    means: List[float] = field(default_factory=list)
+    error: str = None
+
+    @property
+    def failed(self):
+        return self.error is not None
+
+
+class VitrioFrameReader:
+    """ Batched, asynchronous reader on top of vitrio. """
+    name = READER_VITRIO
+    # frames are reduced to float32 buffers: conversion happens during the
+    # read, and the mean of a float32 frame is taken in float64 by numpy.
+    BYTES_PER_PIXEL = 4
+    #: a batch may not mix "one image of a stack" with "whole file" locations,
+    #: and here every location names one frame, so no constraint to work around.
+    DEST_DTYPE = np.float32
+
+    def __init__(self,
+                 eerFrames=DEFAULT_EER_FRAMES,
+                 workers=DEFAULT_WORKERS,
+                 cache=None,
+                 memoryBudgetMb=DEFAULT_MEMORY_BUDGET_MB,
+                 maxInFlight=2):
+        # Imported here and not at module level: the plugin must stay
+        # importable (and usable through ImageHandlerFrameReader) on machines
+        # where the vitrio wheels are not available.
+        import vitrio as vio
+
+        self._vio = vio
+        self.eerFrames = int(eerFrames)
+        self.workers = max(1, int(workers))
+        # One open reader per movie of the batch: reopening a stack costs more
+        # than reading a frame from it, so the cache is sized to the batch.
+        self.cache = int(cache) if cache else max(16, 4 * self.workers)
+        self.memoryBudget = max(1, int(memoryBudgetMb)) * 1024 * 1024
+        self.maxInFlight = max(1, int(maxInFlight))
+        self._executor = None
+        self._loaders = {}
+
+    # ------------------------------------------------------------------ API
+    def numberOfFrames(self, path):
+        """ Frames available in `path`, read from the header only. """
+        loader, readers = self._getLoader(isEer(path))
+        descriptor = self._query(path, readers)
+
+        return self._frameCount(descriptor)
+
+    def readMeans(self, requests):
+        """ {request.key: FrameMeans} for every request. """
+        results = {}
+
+        for eer in (False, True):
+            group = [r for r in requests if isEer(r.path) == eer]
+
+            if group:
+                results.update(self._readGroup(group, eer))
+
+        return results
+
+    # -------------------------------------------------------------- internals
+    def _getExecutor(self):
+        """ The threads that carry the reads of the batch.
+
+        One pool serves both loaders: the batch is read group by group (first
+        the plain movies, then the EERs), so two pools would only double the
+        threads while one of them sits idle.
+        """
+        if self._executor is None:
+            self._executor = self._vio.ThreadPoolExecutor(self.workers)
+
+        return self._executor
+
+    def _getLoader(self, eer):
+        """ Loaders are built once per process and reused: both share one
+        thread pool (see _getExecutor) and each keeps a reader cache.
+        """
+        if eer not in self._loaders:
+            vio = self._vio
+            executor = self._getExecutor()
+
+            if eer:
+                # vio.loader() always builds a plain file reader, so an EER
+                # loader has to be assembled by hand.
+                readers = vio.detector_event_image_reader_provider(
+                    self.eerFrames, binning=1, cache=self.cache)
+                loader = vio.ExecutorImageLoader(readers, executor)
+            else:
+                # The loader caches the files it reads, but it does not lend that
+                # cache to anyone: query_descriptor() called without readers
+                # assembles a provider of its own which opens every file from
+                # scratch. Passing one of our size is what makes inspecting a
+                # movie as cheap as reading a frame of it.
+                readers = vio.reader_provider(cache=self.cache)
+                loader = vio.loader(workers=self.workers, cache=self.cache,
+                                    executor=executor)
+
+            self._loaders[eer] = (loader, readers)
+
+        return self._loaders[eer]
+
+    def _query(self, path, readers):
+        return self._vio.query_descriptor(path, readers)
+
+    @staticmethod
+    def _frameCount(descriptor):
+        """Frames of a descriptor: its first extent when it describes a stack.
+
+        Deliberately not `len(extents) > descriptor.core_rank`, the rule vitrio
+        applies to its own data sources: an MRC file cannot tell a stack of N
+        images from one volume of N planes and vitrio reports the core rank of
+        a movie stack as 3, so that test answers "not a stack" for every movie
+        and reduces the whole analysis to its first frame. A movie is a stack
+        because Scipion says so, the same way the image handler back-end and
+        Movie.getNumberOfFrames() read its third dimension.
+        """
+        extents = tuple(descriptor.extents)
+
+        return extents[0] if len(extents) >= 3 else 1
+
+    def _readGroup(self, requests, eer):
+        """ Read the frames of every request of one shape group. """
+        results = {}
+        byShape = defaultdict(list)
+
+        for request in requests:
+            try:
+                descriptor = self._query(request.path,
+                                         self._getLoader(eer)[1])
+                core = tuple(descriptor.extents[-2:])
+                available = self._frameCount(descriptor)
+                frames = tuple(f for f in request.frames if 1 <= f <= available)
+
+                if not frames:
+                    raise ValueError(
+                        'None of the requested frames %s exists, the movie '
+                        'has %d frame(s).' % (list(request.frames), available))
+
+                byShape[core].append((request, frames))
+                results[request.key] = FrameMeans(frames=frames,
+                                                  means=[None] * len(frames))
+            except Exception as e:
+                results[request.key] = FrameMeans(error='%s: %s'
+                                                  % (type(e).__name__, e))
+                logger.error('Cannot inspect %s -> %s', request.path, e)
+
+        for core, items in byShape.items():
+            self._readShapeGroup(core, items, results, eer)
+
+        return results
+
+    def _readShapeGroup(self, core, items, results, eer):
+        """ One chunk of slots per read, a few chunks in flight at a time.
+
+        Frames of different movies must share a shape to live in the same
+        destination array, which is why requests are grouped by it. The shape
+        is (y, x) and not (x, y): vitrio gives the extents slowest axis first,
+        so the last two of them are the rows and the columns of one image, in
+        the order a numpy array wants them.
+        """
+        vio = self._vio
+        loader, _ = self._getLoader(eer)
+
+        slotsPerChunk = max(1, self.memoryBudget //
+                            (core[0] * core[1] * self.BYTES_PER_PIXEL))
+        # (request, slot of the request, 0-based index in the stack)
+        flat = [(request, i, frame - 1)
+                for request, frames in items
+                for i, frame in enumerate(frames)]
+
+        pending = deque()
+
+        def drainOne():
+            completion, buffer, chunk = pending.popleft()
+
+            try:
+                # get() waits and raises the first failure of the batch.
+                completion.get()
+                means = buffer.mean(axis=(1, 2))
+            except Exception as e:
+                # One completion covers the whole chunk and reports only its
+                # first failure, and a chunk mixes frames of different movies:
+                # before the failure is written against them, every movie of
+                # the chunk gets a read of its own, so one unreadable movie
+                # does not take its neighbors down.
+                logger.error('Failed to read %d frame(s) -> %s; retrying '
+                             'the movies of the chunk one by one.',
+                             len(chunk), e)
+
+                self._retryChunk(loader, core, chunk, results)
+            else:
+                for (request, index, _), mean in zip(chunk, means):
+                    results[request.key].means[index] = float(mean)
+
+            del buffer
+
+        for start in range(0, len(flat), slotsPerChunk):
+            chunk = flat[start:start + slotsPerChunk]
+            buffer = np.empty((len(chunk),) + core, dtype=self.DEST_DTYPE)
+            locations = [vio.ImageLocation(request.path, index)
+                         for request, _, index in chunk]
+            pending.append((vio.read_batch_async(loader, buffer, locations),
+                            buffer, chunk))
+
+            if len(pending) >= self.maxInFlight:
+                drainOne()
+
+        while pending:
+            drainOne()
+
+    def _retryChunk(self, loader, core, chunk, results):
+        """ After a chunk failure, one read per movie of the chunk.
+
+        A request is a handful of frames, so the reads are small and the
+        retries are bounded by the movies the chunk touched. Whatever still
+        fails is marked failed, with the frames it was planned with, so the
+        failure is reported against the movie and not against a frame that
+        was never read.
+        """
+        vio = self._vio
+        byRequest = {}
+
+        for request, index, stackIndex in chunk:
+            byRequest.setdefault(request, []).append((index, stackIndex))
+
+        for request, slots in byRequest.items():
+            result = results[request.key]
+
+            if result.failed:
+                continue
+
+            try:
+                buffer = np.empty((len(slots),) + core, dtype=self.DEST_DTYPE)
+                locations = [vio.ImageLocation(request.path, stackIndex)
+                             for _, stackIndex in slots]
+                # A single frame of the chunk: its failure is its own.
+                vio.read_batch_async(loader, buffer, locations).get()
+                means = buffer.mean(axis=(1, 2))
+            except Exception as e:
+                result.error = '%s: %s' % (type(e).__name__, e)
+                logger.error('Cannot read %s even alone -> %s',
+                             request.path, e)
+            else:
+                for (index, _), mean in zip(slots, means):
+                    result.means[index] = float(mean)
+
+
+class ImageHandlerFrameReader:
+    """ Fallback reader: pwem's ImageHandler, one frame per call.
+
+    Kept so the plugin runs where vitrio wheels are not available (vitrio
+    needs Python >= 3.10). It is the same code path the xmipp protocol uses,
+    and it is measurably slower for exactly the workload of the dose analysis:
+    many files, a few frames each.
+    """
+    name = READER_IMAGE_HANDLER
+
+    def __init__(self, eerFrames=DEFAULT_EER_FRAMES, **kwargs):
+        from pwem.emlib.image import ImageHandler
+
+        self.eerFrames = int(eerFrames)
+        self._ih = ImageHandler()
+
+    def _location(self, path, frame):
+        # Xmipp syntax: the subframes of an EER are grouped into eerFrames
+        # before being read.
+        if isEer(path):
+            path = '%s#%d,4K,uint16' % (path, self.eerFrames)
+
+        return '%d@%s' % (frame, path)
+
+    def numberOfFrames(self, path):
+        _, _, _, n = self._ih.getDimensions(self._location(path, 1))
+
+        return n or 1
+
+    def readMeans(self, requests):
+        results = {}
+
+        for request in requests:
+            means = []
+
+            try:
+                for frame in request.frames:
+                    data = self._ih.read(self._location(request.path,
+                                                        frame)).getData()
+                    means.append(float(np.mean(data)))
+                results[request.key] = FrameMeans(frames=request.frames,
+                                                  means=means)
+            except Exception as e:
+                results[request.key] = FrameMeans(
+                    frames=request.frames,
+                    error='%s: %s' % (type(e).__name__, e))
+                logger.error('Cannot read %s -> %s', request.path, e)
+
+        return results
+
+
+def createReader(name=READER_VITRIO, **kwargs):
+    """ Build a reader by back-end name. """
+    if name == READER_VITRIO:
+        return VitrioFrameReader(**kwargs)
+    elif name == READER_IMAGE_HANDLER:
+        return ImageHandlerFrameReader(**kwargs)
+
+    raise ValueError('Unknown reader "%s", available: %s' % (name, READERS))

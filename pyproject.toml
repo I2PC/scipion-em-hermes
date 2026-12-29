@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scipion-em-hermes"
+dynamic = ["version", "dependencies"]
+description = "Scipion plugin with lightweight, pure python quality control protocols for cryo-EM movies"
+authors = [
+    {name = "Carlos Oscar Sorzano", email = "coss@cnb.csic.es"}
+]
+requires-python = ">=3.10"
+readme = "README.md"
+license = {text = "GNU General Public License v3 (GPLv3)"}
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Image Processing",
+]
+keywords = ["scipion", "cryoem", "quality control", "dose", "movie", "streaming"]
+
+[project.urls]
+Homepage = "https://github.com/scipion-em/scipion-em-hermes"
+Issues = "https://github.com/scipion-em/scipion-em-hermes/issues"
+
+[tool.setuptools.dynamic]
+version = {attr = "hermes.__version__"}
+dependencies = {file = ["requirements.txt"]}
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["hermes*"]
+
+[tool.setuptools.package-data]
+"hermes" = ["protocols.conf", "icon.png", "bin/*.py"]
+
+[project.entry-points."pyworkflow.plugin"]
+hermes = "hermes"
