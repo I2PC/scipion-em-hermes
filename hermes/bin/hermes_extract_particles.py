@@ -78,8 +78,10 @@ def parseArgs(argv=None):
     parser.add_argument('--manifest', required=True,
                         help='json file describing the micrographs of the '
                              'block: a list of {"id", "filename", '
-                             '"coordinates"} with the coordinates already in '
-                             'the pixels of the micrograph.')
+                             '"coordinates"} with the positions already in '
+                             'the pixels of the micrograph. A position may be '
+                             'a whole number or carry a fraction, which is '
+                             'rounded once, here.')
     parser.add_argument('--output-dir', required=True,
                         help='directory where one json per micrograph is '
                              'written (default: %s).' % EXTRACT_DIR)
@@ -135,13 +137,15 @@ def readManifest(path):
 
     The coordinates of a block are not in the json. Half a million of them is
     the largest thing a manifest would have to say, and json would spend a second
-    and ten megabytes saying it; they go in one `.npy` of int32 next to it, which
-    is read by mmap and sliced per micrograph, so the cost of handing them over
-    is the cost of reading them, which is a memcpy.
+    and ten megabytes saying it; they go in one `.npy` next to it, which is read
+    by mmap and sliced per micrograph, so the cost of handing them over is the
+    cost of reading them, which is a memcpy.
 
-    The type is part of the fidelity: xmipp keeps a coordinate in an `int`
-    (Particle_coords::X), so whatever the picking left in the fractional part is
-    gone before the cut, and it is gone here the same way.
+    Whatever the array holds is what is cut at. A coordinate arrives whole -
+    xmipp keeps one in an `int` (Particle_coords::X) and the protocol truncates
+    to the same thing before writing it - and a position that has a shift folded
+    into it arrives with its fraction, which the cut rounds once. Both are the
+    number of pixels of the micrograph, and neither is adjusted here.
     """
     with open(path) as f:
         manifest = json.load(f)
@@ -174,9 +178,14 @@ def entryCoordinates(entry, coords):
     A slice of the array when the manifest points at one, which is the normal
     route; an inline list is accepted too, because a manifest is small enough to
     write by hand when something has to be reproduced.
+
+    Read as doubles, which is what lets a position carry the fraction of a shift
+    that has been folded into it: an int32 array would truncate it towards zero
+    and move the particle half a pixel. Whole positions are unaffected, since
+    rounding a whole number is leaving it alone.
     """
     if 'coordinates' in entry:
-        return np.asarray(entry['coordinates'], dtype=np.int32)
+        return np.asarray(entry['coordinates'], dtype=np.float64)
 
     offset = int(entry.get('offset', 0))
     count = int(entry['count'])
@@ -191,7 +200,7 @@ def entryCoordinates(entry, coords):
                          'and the array holds %d'
                          % (entry['id'], count, offset, len(part)))
 
-    return np.asarray(part, dtype=np.int32)
+    return np.asarray(part, dtype=np.float64)
 
 
 def resultPath(outputDir, micId):

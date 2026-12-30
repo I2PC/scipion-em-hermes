@@ -14,6 +14,11 @@
  easily ruined: everything the extraction writes into a box is what every
  downstream protocol will believe about the particle.
 
+ The input is either a set of coordinates - the normal case, straight from a
+ picker - or a set of particles, which is the same boxes cut again: at the
+ position of every particle *plus* the shift it carries, when those shifts are
+ asked to be applied. See "Extracting from particles" below.
+
  Design of this protocol, which is what makes it different from the xmipp
  version it is derived from:
 
@@ -43,6 +48,31 @@
  another one, and how big that box is - follows xmipp3's protocol exactly,
  down to the truncation of the scaled coordinate, because a particle extracted
  with the two must be the same particle.
+
+ Extracting from particles
+ -------------------------
+ A set of particles is a set of boxes that were already cut once, and it knows
+ two things about each of them that a coordinate does not: where its particle
+ really is - the coordinate says where the box was centred, and the transform
+ says how far the particle has since moved inside it - and how big its pixels
+ are. Cutting those boxes again is therefore a matter of the position, and of
+ nothing else: the micrographs are the ones the particles were picked on, the
+ boxes are cut from them as always, and what changes is where.
+
+ The position a box is cut at is the coordinate *plus* the shift, both in the
+ pixels of the input set and scaled to the pixels being cut. A box can only be
+ centred on a whole pixel of the micrograph, so the fraction the rounding leaves
+ behind is kept where a shift belongs - in the transform of the output particle,
+ which now says how far the particle is from the centre of the box it is in. The
+ coordinate and the shift of an output particle therefore add up to where the
+ particle is, which is the invariant that lets this be done again.
+
+ Left alone - the default - the particles are cut where their coordinates say
+ and keep their shifts, scaled to the sampling of the output: that is the same
+ extraction with different pixels, and the same particles.
+
+ The angles are kept either way, and the CTF is not: the micrographs are read
+ raw, and the model of the input belongs to the set that measured it.
 """
 import hashlib
 import json
@@ -58,7 +88,8 @@ import pyworkflow.protocol.params as params
 from pyworkflow.protocol import ProtStreamingBase
 from pyworkflow.utils import Message, makePath
 
-from pwem.objects import Particle, SetOfParticles
+from pwem.constants import ALIGN_2D, ALIGN_PROJ
+from pwem.objects import Coordinate, Particle, SetOfParticles
 from pwem.protocols import EMProtocol
 
 from .. import Plugin
@@ -68,7 +99,7 @@ from ..lib.constants import (ATTR_LOCAL_AVERAGE, DEFAULT_DUST_THRESHOLD,
                          DEFAULT_OUTPUT_DTYPE, DEFAULT_THREADS_PER_BLOCK,
                          EXTRACT_DIR, EXTRACT_FILE_PATTERN, OUTPUT_DTYPES,
                          STACK_DIR, STACK_FILE_PATTERN)
-from ..lib.extractcore import evenBox
+from ..lib.extractcore import evenBox, xmippRound
 from ..lib.streaming_base import HermesStreamingBase
 
 EXTRACT_SCRIPT = 'hermes_extract_particles.py'
@@ -81,9 +112,10 @@ FACTOR_BOXSIZE = 1.5
 
 class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
                                  EMProtocol):
-    """ Extract the particles of a set of coordinates from their micrographs,
-    in blocks and in parallel, with dust removal, Fourier downsampling,
-    contrast inversion and ramp normalization.
+    """ Extract the particles of a set of coordinates - or of a set of
+    particles, at their positions and shifts - from their micrographs, in
+    blocks and in parallel, with dust removal, Fourier downsampling, contrast
+    inversion and ramp normalization.
 
     The input is a set of coordinates, which brings its micrographs with it,
     and the output is a set of particles: one stack of boxes per micrograph and
@@ -95,6 +127,12 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
     picking that produces the coordinates. A micrograph that is already being
     extracted does not get re-extracted if more coordinates arrive for it,
     which is the same rule xmipp3 works under.
+
+    When the input is a set of particles the same rule has a sharper edge - a
+    particle arriving for a micrograph that is already cut could not join a
+    stack that is written - so nothing is cut until the input set has closed.
+    The blocks still run side by side, and the output still appears block by
+    block; what waits is the first cut.
 
     ## Micrographs per block
 
@@ -145,6 +183,7 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
         self.streamClosed = False
         self._discoveryDone = False
         self._lastOutstanding = None
+        self._saidItWaitsForTheInput = False
         self.finished = False
 
     # -------------------------- DEFINE param functions ----------------------
@@ -152,15 +191,35 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
         form.addSection(label=Message.LABEL_INPUT)
 
         form.addParam('inputCoordinates', params.PointerParam,
-                      pointerClass='SetOfCoordinates', important=True,
-                      label='Input coordinates',
-                      help='Select the coordinates to extract. The '
-                           'micrographs they were picked on come with them, '
-                           'and they are what the particles are cut from. The '
-                           'set may still be growing: a micrograph is '
-                           'extracted the first time it arrives with '
-                           'coordinates, and the output set stays open until '
-                           'the input one closes.')
+                      pointerClass='SetOfCoordinates,SetOfParticles',
+                      important=True, label='Input coordinates or particles',
+                      help='Select the coordinates to extract, or the '
+                           'particles to extract again. The micrographs they '
+                           'were picked on come with them, and they are what '
+                           'the particles are cut from. A set of coordinates '
+                           'may still be growing: a micrograph is extracted '
+                           'the first time it arrives with coordinates, and '
+                           'the output set stays open until the input one '
+                           'closes. A set of particles is cut once it has '
+                           'closed, so that every particle of a micrograph is '
+                           'cut from the same read of it.')
+        form.addParam('applyShifts', params.BooleanParam, default=False,
+                      condition='_hasShifts', important=True,
+                      label='Apply the shifts of the input',
+                      help='The input particles carry shifts that have not '
+                           'been applied: the alignment of a refinement, or '
+                           'the shift a previous extraction left in them.\n'
+                           'Cut every box at the position of its particle '
+                           '*plus* its shift, and leave in the shift of the '
+                           'output only what could not be cut: a box can be '
+                           'centred on a whole pixel of the micrograph and no '
+                           'further, so the fraction the rounding leaves stays '
+                           'in the transform, where the coordinate and the '
+                           'shift of a particle together say where it is. The '
+                           'angles are kept.\n'
+                           'Left unset, the particles are cut where their '
+                           'coordinates are and keep their shifts, scaled to '
+                           'the sampling of the output.')
         form.addParam('boxSize', params.IntParam, default=-1, important=True,
                       label='Box size',
                       help='Edge of the extracted particles, in pixels of the '
@@ -168,7 +227,9 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
                            'Leave it at -1 to take the box of the '
                            'coordinates times 1.5, rounded to an even number, '
                            'which is what xmipp does with a coordinate that '
-                           'marks a particle rather than frames it.')
+                           'marks a particle rather than frames it; with a '
+                           'set of particles as the input it is the edge those '
+                           'particles have, which is the same physical box.')
         form.addParam('doDownsample', params.BooleanParam, default=False,
                       important=True,
                       label='Downsample the micrographs',
@@ -480,15 +541,34 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
         which a row of coordinates only references.
         """
         with self._lock:
-            coords = self._openInputSet()
-            self.streamClosed = coords.isStreamClosed()
+            inputSet = self._openInputSet()
+            self.streamClosed = inputSet.isStreamClosed()
 
             if self.streamClosed and self._discoveryDone:
                 return []
 
-            withCoords = set(coords.getUniqueValues('_micId'))
+            if not self.streamClosed and self._fromParticles():
+                # The rule that a micrograph is cut once is the same one the
+                # coordinates are extracted under, and here it has a sharper
+                # edge: a particle arriving for a micrograph that is already
+                # cut cannot join a stack that is written, and would simply be
+                # missing from the output. Waiting for the input costs nothing
+                # it does not cost anyway - a set of particles to be extracted
+                # again is nearly always a closed one - and it is the only way
+                # an open one can be answered completely.
+                if not self._saidItWaitsForTheInput:
+                    self._saidItWaitsForTheInput = True
+                    self.info('Waiting for the input particles to close '
+                              'before cutting anything: the particles of a '
+                              'micrograph are cut from one read of it, so a '
+                              'particle arriving later could not be added to '
+                              'a stack that is already written.')
+
+                return []
+
+            withCoords = set(inputSet.getUniqueValues('_micId'))
             newIds = [mic.getObjId()
-                      for mic in coords.getMicrographs()
+                      for mic in self._inputMicrographs()
                       if mic.getObjId() in withCoords
                       and mic.getObjId() not in self.insertedMicIds]
 
@@ -556,8 +636,9 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
             return
 
         batchByMic = []
-        coords = self._openInputSet()
+        inputSet = self._openInputSet()
         boxScale = self.getBoxScale()
+        applyShifts = self._mustApplyShifts()
 
         for micId in toPublish:
             mic = self._inputMicrographs().getItem('id', micId)
@@ -576,34 +657,24 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
             batch = []
 
             if kept:
-                coordinates = self._coordinatesOf(coords, mic)
+                items = self._itemsOf(inputSet, mic)
 
-                if len(kept) > len(coordinates) or \
-                        any(k >= len(coordinates) for k in kept):
+                if len(kept) > len(items) or \
+                        any(k >= len(items) for k in kept):
                     self.error('Micrograph %d reports a particle extracted '
-                               'from a coordinate the input set does not have '
-                               'any more; it is left out and Continue '
+                               'from a row of the input that the set does not '
+                               'have any more; it is left out and Continue '
                                'extracts it again.' % micId)
                     self.extractedMicIds.discard(micId)
                     self.failedMicIds.add(micId)
                     continue
 
                 stack = os.path.abspath(self._getStackPath(micId))
-                particle = Particle()
-
-                for index, particleNumber in enumerate(kept):
-                    # The coordinate of the particle is in the pixels of the
-                    # box it was cut into, which is what a downstream protocol
-                    # centres on.
-                    coordinate = coordinates[particleNumber].clone()
-                    coordinate.scale(boxScale)
-                    particle.copyObjId(coordinate)
-                    particle.setLocation(index + 1, stack)
-                    particle.setCoordinate(coordinate)
-                    particle.setMicId(micId)
-                    setAttribute(particle, ATTR_LOCAL_AVERAGE,
-                                 result['localAverage'][index])
-                    batch.append(particle.clone())
+                batch = [self._makeParticle(items[number], index + 1, stack,
+                                            micId,
+                                            result['localAverage'][index],
+                                            boxScale, applyShifts)
+                         for index, number in enumerate(kept)]
 
             # A micrograph whose every coordinate fell outside of it has
             # nothing to publish, but it is done and must be marked as such:
@@ -623,6 +694,77 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
 
         self.info('Published %d particle(s) of %d micrograph(s).'
                   % (self.totalParticles, len(self.publishedMicIds)))
+
+    def _makeParticle(self, source, location, stack, micId, localAverage,
+                      scale, applyShifts):
+        """ The item of the output that one row of the input becomes.
+
+        A coordinate lends its position and nothing else, and the particle that
+        comes out is a new object wearing its id. A particle lends everything it
+        is - the id, the angles, the class it was sorted into - because
+        extracting a set again is meant to hand back the same set with different
+        pixels, and only the position and the shift are rewritten. They are the
+        two things an extraction has an opinion about.
+        """
+        cut = self._cutPosition(source, scale, applyShifts)
+
+        # Given rather than inherited in both modes: a coordinate never had an
+        # id of a particle to inherit, and in the other mode the id a clone
+        # carries is exactly the one that is wanted - the number the input knows
+        # the particle by, which is how a protocol downstream finds the one it
+        # started from. Saying it in both branches is what keeps it true in
+        # both.
+        particle = Particle() if isinstance(source, Coordinate) else source.clone()
+        particle.copyObjId(source)
+
+        if isinstance(source, Coordinate):
+            coordinate = source.clone()
+        else:
+            coordinate = source.getCoordinate().clone()
+            self._carryShifts(particle, cut, scale, applyShifts)
+
+        # The coordinate of a particle is where its box was centred, in the
+        # pixels of the box, and it is written from the same number the cut was
+        # made with rather than recomputed from the input: a coordinate that
+        # says one thing and a box that is another is the kind of disagreement
+        # that is only ever found in a refinement that converges on nothing.
+        coordinate.setPosition(*([xmippRound(v) for v in cut] if applyShifts
+                                 else cut))
+        coordinate.setMicId(micId)
+        particle.setLocation(location, stack)
+        particle.setCoordinate(coordinate)
+        particle.setMicId(micId)
+        particle.setSamplingRate(self.getOutputSampling())
+        setAttribute(particle, ATTR_LOCAL_AVERAGE, localAverage)
+
+        return particle
+
+    @staticmethod
+    def _carryShifts(particle, cut, scale, applyShifts):
+        """ What the transform of an output particle says about where it is.
+
+        With the shifts applied, the box went to the whole pixel nearest to the
+        particle and what it could not move by is left in the shift: the
+        coordinate and the shift of the output add up to the position the
+        particle was cut at, which is what lets the next extraction apply them
+        again without losing anything on the way. Without, the box did not move
+        and the shift is the same distance measured in the pixels of the output.
+
+        The shift along the beam is never applied - a box is cut in two
+        dimensions - so it is only ever rescaled.
+        """
+        transform = particle.getTransform()
+
+        if transform is None:
+            return
+
+        _, _, zShift = transform.getShifts()
+
+        if applyShifts:
+            transform.setShifts(cut[0] - xmippRound(cut[0]),
+                                cut[1] - xmippRound(cut[1]), zShift * scale)
+        else:
+            transform.scaleShifts(scale)
 
     def _updateFinishedState(self):
         """ Done when the input is closed and every micrograph that arrived
@@ -721,39 +863,164 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
                       'particle(s) already published.'
                       % (len(self.extractedMicIds), self.totalParticles))
 
-    # ------------------------------ GEOMETRY ---------------------------------
+    # ------------------------------ THE INPUT --------------------------------
     def getCoords(self):
+        """ The input set: the coordinates, or the particles to cut again. """
         return self.inputCoordinates.get()
+
+    def _fromParticles(self):
+        """ Whether the input is a set of particles rather than of coordinates.
+
+        The type of the input is all that the two modes differ in: a set of
+        particles brings its own pixels and its own idea of where each particle
+        is, and everything downstream - where a box is cut, and what the output
+        item says about itself - follows from that.
+        """
+        inputSet = self.getCoords()
+
+        return isinstance(inputSet, SetOfParticles)
+
+    def _hasShifts(self):
+        """ Whether the input is a set of particles that could carry shifts.
+
+        Also the condition of the parameter, which is only worth showing when
+        there is something to apply; a set with an alignment has shifts by
+        definition, even when a refinement has not moved any of them yet.
+        """
+        inputSet = self.getCoords()
+
+        return self._isParticlesWithShifts(inputSet)
+
+    @staticmethod
+    def _isParticlesWithShifts(inputSet):
+        return (isinstance(inputSet, SetOfParticles)
+                and inputSet.hasAlignment())
+
+    def _mustApplyShifts(self):
+        """ What the parameter says once the input has a say in it: with no
+        shifts to apply there is nothing to apply, whatever was asked.
+        """
+        return bool(self.applyShifts.get()) and self._hasShifts()
 
     def _inputMicrographs(self):
         """ The micrographs the particles are cut from: the ones the
         coordinates belong to.
+
+        A set of particles does not hold its micrographs, it holds the
+        coordinates it was extracted from, which hold them; without that chain
+        there is nothing to cut the boxes out of, and saying so is better than
+        cutting them out of nothing.
         """
-        return self.getCoords().getMicrographs()
+        inputSet = self.getCoords()
+
+        if isinstance(inputSet, SetOfParticles):
+            coords = inputSet.getCoordinates()
+
+            return coords.getMicrographs() if coords is not None else None
+
+        return inputSet.getMicrographs()
+
+    # ------------------------------ GEOMETRY ---------------------------------
 
     def _getDownFactor(self):
         return float(self.downFactor.get()) if self.doDownsample else 1.0
+
+    def _defaultBoxSize(self):
+        """ What -1 asks for: the frame the input already puts around a
+        particle, in pixels of the micrographs, or None when the input does not
+        have one to give.
+
+        A coordinate marks a particle without framing it, so the frame has to be
+        guessed and xmipp guesses it 1.5 times the size of the template that was
+        matched. A particle is already framed - it *is* a box - and its edge is
+        the thing to reproduce, in the pixels of the micrograph it is cut out of
+        again rather than in its own.
+        """
+        if self._fromParticles():
+            particles = self.getCoords()
+            dims = particles.getDim()
+
+            if not dims or not dims[0]:
+                return None
+
+            return (dims[0] * particles.getSamplingRate()
+                    / self._inputMicrographs().getSamplingRate())
+
+        return self.getCoords().getBoxSize() * FACTOR_BOXSIZE
 
     def getExtractBoxSize(self):
         """ Edge of the boxes, in pixels of the micrographs as extracted. """
         downFactor = self._getDownFactor()
 
         if self.boxSize.get() == -1:
-            boxSize = evenBox(self.getCoords().getBoxSize() * FACTOR_BOXSIZE)
+            default = self._defaultBoxSize()
+
+            if default is None:
+                raise ValueError('the input particles do not say how big they '
+                                 'are, so a box size has to be given.')
+
+            boxSize = evenBox(default)
         else:
             boxSize = int(self.boxSize.get())
 
         return evenBox(boxSize / downFactor) if downFactor > 1 else boxSize
 
     def getBoxScale(self):
-        """ What a coordinate has to be multiplied by to land in the box.
+        """ What a position of the input has to be multiplied by to land in the
+        box being cut.
 
         Picking and extraction are normally done on the same micrographs,
         which is why the sampling of the two cancels here and only the
         downsampling is left; xmipp3 keeps the two apart because it can
         extract micrographs other than the ones that were picked.
+
+        A particle does not cancel the same way: its coordinate is in the pixels
+        of the particle, which are the micrograph's divided by whatever
+        downsampling produced it, and those have to come back before the
+        downsampling of this extraction goes out.
         """
+        if self._fromParticles():
+            return (self.getCoords().getSamplingRate()
+                    / self.getOutputSampling())
+
         return 1.0 / self._getDownFactor()
+
+    def _cutPosition(self, item, scale, applyShifts):
+        """ Where the box of one row of the input is cut, in pixels of the
+        image the boxes are cut from.
+
+        A coordinate is truncated, as xmipp truncates it: the particle is meant
+        to end up in the same box it was picked with, and a position that has
+        moved on its own account is a different particle. With the shifts folded
+        in the position is a genuinely new one, and it is handed over whole for
+        the cut to round once, which is also what leaves the fraction that the
+        output particle keeps as its shift.
+        """
+        x, y = self._positionOf(item, applyShifts)
+
+        return (x * scale, y * scale) if applyShifts else (
+            int(x * scale), int(y * scale))
+
+    @staticmethod
+    def _positionOf(item, applyShifts):
+        """ Where the input says this particle is, in the pixels of the input.
+
+        The coordinate is where the box was centred and the shift is how far the
+        particle has moved inside it since; both are measured in the pixels of
+        the set they belong to, which is why they can simply be added.
+        """
+        if isinstance(item, Coordinate):
+            return float(item.getX()), float(item.getY())
+
+        coordinate = item.getCoordinate()
+        x, y = float(coordinate.getX()), float(coordinate.getY())
+
+        if applyShifts and item.hasTransform():
+            xShift, yShift, _ = item.getTransform().getShifts()
+            x += xShift
+            y += yShift
+
+        return x, y
 
     def getOutputSampling(self):
         downFactor = self._getDownFactor()
@@ -763,8 +1030,11 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
     def getOutputDataType(self):
         return OUTPUT_DTYPES[self.outputDataType.get()]
 
-    def _coordinatesOf(self, coords, mic):
-        """ The coordinates of one micrograph, in a fixed order, kept.
+    def _itemsOf(self, inputSet, mic):
+        """ The rows of the input that belong to one micrograph, in a fixed
+        order, kept: coordinates in one mode, particles in the other, and the
+        same query for both, since a particle carries the micrograph id of the
+        coordinate it came from.
 
         Queried by micrograph id rather than taken from iterCoordinates: that
         one resolves the micrograph of every coordinate it returns, which is a
@@ -780,10 +1050,10 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
         publishing has to agree with the extraction about what a position
         means.
         """
-        return sorted((coord.clone()
-                       for coord in coords.iterItems(
+        return sorted((item.clone()
+                       for item in inputSet.iterItems(
                            where='_micId=%d' % int(mic.getObjId()))),
-                      key=lambda coord: coord.getObjId())
+                      key=lambda item: item.getObjId())
 
     # ------------------------------- FILES -----------------------------------
     def _getExtractPath(self):
@@ -831,8 +1101,15 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
         coordinates = []
 
         with self._lock:
+            inputSet = self._openInputSet()
             mics = self._inputMicrographs()
             scale = self.getBoxScale()
+            applyShifts = self._mustApplyShifts()
+            # Whole numbers while a position is only a coordinate, and doubles
+            # as soon as one carries a shift: the array is read back with the
+            # type it was written with, so this is where the fraction either
+            # exists or does not.
+            dtype = np.float32 if applyShifts else np.int32
 
             for micId in micIds:
                 mic = mics.getItem('id', micId)
@@ -842,10 +1119,8 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
                                % micId)
                     continue
 
-                positions = [[int(coord.getX() * scale),
-                              int(coord.getY() * scale)]
-                             for coord in
-                             self._coordinatesOf(self.getCoords(), mic)]
+                positions = [self._cutPosition(item, scale, applyShifts)
+                             for item in self._itemsOf(inputSet, mic)]
 
                 if not positions:
                     continue
@@ -854,7 +1129,7 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
                                 'filename': self._absolute(mic.getFileName()),
                                 'offset': sum(len(p) for p in coordinates),
                                 'count': len(positions)})
-                coordinates.append(np.array(positions, dtype=np.int32))
+                coordinates.append(np.array(positions, dtype=dtype))
 
         if not entries:
             self.warning('No micrograph of this block is left to extract.')
@@ -916,14 +1191,38 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
         edge of the particles is to be read from the stacks - which is also
         where xmipp3's extraction leaves it.
 
+        The pixels come from the micrographs, so the set is described by them:
+        their acquisition, their sampling once the downsampling is applied. What
+        the pixels *are* - the angles the particles carry - comes from the input
+        instead, and a set of particles that went through a refinement has to
+        say so on its own behalf, or the next protocol reads its angles as
+        nobody's.
+
+        The coordinates the set points at are the picking when the boxes were
+        cut where the picking said, and nothing when they were not: a set that
+        points at positions the particles are not at is worse than one that
+        points at nothing.
+
         The name is the one of the base's _getOutputStream convention; this
         protocol has a single output, so it goes unused.
         """
         particles = SetOfParticles(filename=self._getPath('particles.sqlite'))
         particles.copyInfo(self._inputMicrographs())
         particles.setSamplingRate(self.getOutputSampling())
-        particles.setCoordinates(self.inputCoordinates)
         particles.setHasCTF(False)
+
+        if self._fromParticles():
+            inputParticles = self.getCoords()
+            particles.setAlignment(inputParticles.getAlignment())
+
+            if not self._mustApplyShifts():
+                coords = inputParticles.getCoordinates()
+
+                if coords is not None:
+                    particles.setCoordinates(coords)
+        else:
+            particles.setCoordinates(self.inputCoordinates)
+
         particles.setStreamState(Set.STREAM_OPEN)
         # Write the properties right away: an sqlite without them would be
         # visible to the project in the meantime.
@@ -941,7 +1240,24 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
         mics = self._inputMicrographs()
 
         if mics is None:
-            errors.append('The coordinates do not carry any micrographs.')
+            errors.append('The %s do not carry the micrographs they were '
+                          'picked on, so there is nothing to cut the particles '
+                          'out of.'
+                          % ('particles' if self._fromParticles()
+                             else 'coordinates'))
+
+            return errors
+
+        if self._fromParticles():
+            errors.extend(self._validateParticles())
+
+            if errors:
+                return errors
+
+        if self.boxSize.get() == -1 and self._defaultBoxSize() is None:
+            errors.append('The input particles do not say how big they are, so '
+                          'the edge of the boxes has to be given instead of '
+                          'left at -1.')
 
             return errors
 
@@ -969,16 +1285,57 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
 
         return errors
 
+    def _validateParticles(self):
+        """ What a set of particles needs before its boxes can be cut again.
+
+        Everything here is a question about what the set declares rather than
+        about what is in it: the positions are read row by row while the blocks
+        run, and a set that does not know its own pixels or its own alignment
+        cannot be asked again later without changing what the run meant.
+        """
+        errors = []
+        particles = self.getCoords()
+
+        if not particles.getSamplingRate():
+            errors.append('The input particles do not say how big their pixels '
+                          'are, so their coordinates cannot be put back on the '
+                          'micrographs.')
+
+        first = particles.getFirstItem()
+
+        if first is None:
+            errors.append('The input particles are empty.')
+        elif not first.hasCoordinate():
+            errors.append('The input particles do not have coordinates, so '
+                          'there is no position to cut their boxes at.')
+
+        if (self._mustApplyShifts()
+                and particles.getAlignment() not in (ALIGN_2D, ALIGN_PROJ)):
+            errors.append('The shifts of the input particles cannot be '
+                          'applied: their alignment is neither 2D nor '
+                          'projection, so what those shifts are measured in is '
+                          'not known.')
+
+        return errors
+
     def _summary(self):
         if not self.extractedMicIds:
             return ['No micrograph extracted yet.']
 
-        return ['Extracted %d particle(s) from %d micrograph(s), boxes of %d '
-                'pixels at %g A/pixel; %d coordinate(s) out of the '
-                'micrograph.'
-                % (self.totalParticles, len(self.extractedMicIds),
-                   self.getExtractBoxSize(), self.getOutputSampling(),
-                   self.droppedCount)]
+        messages = ['Extracted %d particle(s) from %d micrograph(s), boxes of '
+                    '%d pixels at %g A/pixel; %d position(s) out of the '
+                    'micrograph.'
+                    % (self.totalParticles, len(self.extractedMicIds),
+                       self.getExtractBoxSize(), self.getOutputSampling(),
+                       self.droppedCount)]
+
+        if self._fromParticles():
+            messages.append('Cut again from the input particles, %s.'
+                            % ('at their position plus their shift'
+                               if self._mustApplyShifts()
+                               else 'at their position'))
+
+        return messages
 
     def _methods(self):
         messages = []
@@ -1003,5 +1360,17 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
                            self.backgroundRadius.get() if
                            self.backgroundRadius.get() > 0 else
                            self.getExtractBoxSize() // 2))
+
+        if self._mustApplyShifts():
+            messages.append('\nThe boxes were cut at the coordinate of each '
+                            'input particle plus its shift, and the fraction of '
+                            'a micrograph pixel that a box could not be moved '
+                            'by was left as the shift of the output, so that '
+                            'the coordinate and the shift of a particle still '
+                            'add up to where it was cut.')
+        elif self._fromParticles():
+            messages.append('\nThe boxes were cut at the coordinate of each '
+                            'input particle and their shifts were kept, scaled '
+                            'to the sampling of the output.')
 
         return messages

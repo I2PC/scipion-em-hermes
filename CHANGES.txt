@@ -74,6 +74,23 @@
   the tmp directory of the run, which is both the fastest way to hand over half a
   million of them and the only one that keeps them whole (xmipp stores a
   coordinate in an int).
+* The extraction can also take a set of PARTICLES as its input, which is the
+  same boxes cut again - the re-extraction of a dataset whose particles have
+  since been aligned, so that their micrographs show them where they really are.
+  Each box is cut at the coordinate of the particle PLUS the shift it carries
+  (the "apply the shifts" option, which appears only when the input has an
+  alignment), and the fraction of a micrograph pixel a box could not be moved by
+  is left as the shift of the output particle, so the coordinate and the shift of
+  a particle keep adding up to where it was cut and the operation can be done
+  again without losing anything. Left alone the particles are cut where their
+  coordinates are and keep their shifts, scaled to the sampling of the output,
+  which is the same extraction with different pixels. The particles are cut only
+  once their set has closed (a particle arriving for a micrograph that is already
+  cut could not join a stack that is written), the output keeps the id, the angles
+  and the class of the input particles, and the box of -1 is the edge the input
+  particles have, which is the same physical box. The positions are handed to the
+  program in a float .npy when the shifts are applied, so that the fraction of a
+  shift survives to the cut instead of being truncated away.
 * Fix in the three streaming protocols: the transform relation of an output set
   was defined before the set was stored in the mapper, where it has no id yet, so
   the first publish of a run died with "Before adding a relation, the object

@@ -49,9 +49,11 @@ except ImportError:  # pragma: no cover - mrcfile is a dependency
 
 try:
     import pyworkflow as pw
-    from pyworkflow.object import Set
+    from pyworkflow.object import Pointer, Set
     from pyworkflow.tests import BaseTest, setupTestProject
-    from pwem.objects import Coordinate, SetOfCoordinates, SetOfParticles
+    from pwem.constants import ALIGN_2D, ALIGN_3D
+    from pwem.objects import (Coordinate, Particle, SetOfCoordinates,
+                              SetOfParticles, Transform)
     from pwem.protocols import ProtImportMicrographs
 except ImportError:  # pragma: no cover - outside a Scipion installation
     raise unittest.SkipTest('the protocol tests need a Scipion installation')
@@ -65,6 +67,7 @@ if pw.Config.getDomain() is None:
     pw.Config.setDomain('pwem')
 
 from ..lib.constants import ATTR_LOCAL_AVERAGE, EXTRACT_DIR
+from ..lib.extractcore import firstIndex, xmippRound
 from ..protocols import HermesProtExtractParticles
 
 SHAPE = (96, 120)  # rows, cols of the synthetic micrographs
@@ -374,6 +377,362 @@ class TestExtractParticles(BaseTest):
             time.sleep(1)
 
         self.fail('the protocol was still running after %d s' % timeout)
+
+
+# ---------------------------------------------------------------------------
+# Extracting from particles
+# ---------------------------------------------------------------------------
+#: row, col in micrograph pixels of the particle planted in the micrographs of
+#: this class: the one position every box here is cut around, and the argmax of
+#: the box that comes out.
+BLOB = (48, 60)
+BLOB_SIGMA = 3.5
+#: (x, y) of the coordinate and (dx, dy) of the shift, in micrograph pixels.
+#: The first particle is where its box was cut; the other two have since moved
+#: by more than half a pixel, which is what makes the two answers - apply the
+#: shifts or keep them - give different boxes. All of them are even, so that the
+#: same numbers mean the same thing in the pixels of a set sampled twice as
+#: coarse.
+SHIFTS = [(60, 48, 0.0, 0.0),
+          (54, 48, 6.4, 0.0),
+          (60, 52, 0.0, -4.3)]
+
+
+def writeBlobMicrograph(path, seed=7):
+    """ The background of the other class with a particle in it.
+
+    No dust and no contrast inversion either: the point of these micrographs is
+    that the brightest pixel of a box says where it was cut, and a repair would
+    take the particle away before the box was ever cut.
+    """
+    rng = np.random.default_rng(seed)
+    rows, cols = np.mgrid[0:SHAPE[0], 0:SHAPE[1]]
+    image = (100.0 + 20.0 * np.sin(2 * np.pi * cols / 40.0)
+             + 10.0 * np.cos(2 * np.pi * rows / 33.0)
+             + rng.normal(0.0, 3.0, SHAPE))
+    image += 400.0 * np.exp(-(((rows - BLOB[0]) ** 2
+                               + (cols - BLOB[1]) ** 2)
+                              / (2 * BLOB_SIGMA ** 2)))
+
+    with mrcfile.new(path, overwrite=True) as mrc:
+        mrc.set_data(image.astype(np.float32))
+        mrc.voxel_size = PIXEL_SIZE
+
+
+class TestReextractParticles(BaseTest):
+    """ The same boxes cut again. The input is a set of particles, and where a
+    box is cut follows from its coordinate, from its shift, or from both.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if mrcfile is None:
+            raise unittest.SkipTest('needs mrcfile')
+
+        cls.micDir = tempfile.mkdtemp(prefix='hermes_reextract_')
+
+        for number in range(1, N_MICS + 1):
+            writeBlobMicrograph(os.path.join(cls.micDir,
+                                             'mic_%03d.mrc' % number),
+                                seed=7 + number)
+
+        setupTestProject(cls)
+
+        cls.protImport = cls.newProtocol(
+            ProtImportMicrographs,
+            importFrom=ProtImportMicrographs.IMPORT_FROM_FILES,
+            filesPath=cls.micDir,
+            filesPattern='mic_*.mrc',
+            samplingRate=PIXEL_SIZE)
+        cls.launchProtocol(cls.protImport)
+        cls.setCounter = 0
+
+        # A stack for the input particles to live in. A set of images declares
+        # the edge of its particles by reading the file of the first of them, so
+        # the file has to exist - even though these boxes are exactly the ones
+        # being cut again, and nothing will read them a second time.
+        cls.stackFn = os.path.join(cls.micDir, 'input_stack.mrcs')
+
+        with mrcfile.new(cls.stackFn, overwrite=True) as mrc:
+            mrc.set_data(np.zeros((len(SHIFTS), BOX, BOX), dtype=np.float32))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.micDir, ignore_errors=True)
+
+    # ------------------------------ FIXTURES ---------------------------------
+    @classmethod
+    def makeParticles(cls, sampling=PIXEL_SIZE, alignment=ALIGN_2D,
+                      coordinates=True):
+        """ A set of particles over the imported micrographs: each one carries
+        the coordinate its box was cut at, the shift that has been refined on it
+        since, and the pixels all of that is measured in.
+
+        `sampling` is the point of the whole fixture - a set that came out of an
+        extraction with a downsampling has coordinates in its own coarse pixels,
+        and the micrographs they are cut from again are finer - and `coordinates`
+        is the chain of pointers a real set has: particles to coordinates to
+        micrographs, which is the only way this protocol learns what to read.
+        """
+        cls.setCounter += 1
+        fn = cls.protImport._getPath('particles_%02d.sqlite' % cls.setCounter)
+
+        if exists(fn):
+            os.remove(fn)
+
+        mics = cls.protImport.outputMicrographs
+        scale = PIXEL_SIZE / sampling  # micrograph pixels into pixels of the set
+        parts = SetOfParticles(filename=fn)
+        parts.setSamplingRate(sampling)
+        parts.setAlignment(alignment)
+        parts.setStreamState(Set.STREAM_CLOSED)
+
+        if coordinates:
+            coordsName = 'outputCoordinates%02d' % cls.setCounter
+            coords = SetOfCoordinates(
+                filename=cls.protImport._getPath('coords_%02d.sqlite'
+                                                 % cls.setCounter),
+                indexes=['_micId'])
+            coords.setBoxSize(BOX)
+            coords.setMicrographs(mics)
+            coords.setStreamState(Set.STREAM_CLOSED)
+            coords.enableAppend()
+
+            for mic in mics:
+                for x, y, _, _ in SHIFTS:
+                    coordinate = Coordinate(x=int(round(x * scale)),
+                                            y=int(round(y * scale)))
+                    coordinate.setMicrograph(mic)
+                    coords.append(coordinate)
+
+            coords.write()
+            # The pointer has to be the one that says "the output of that
+            # protocol", as a protocol would make it, and not one to the object:
+            # a set written to a file cannot carry a direct reference to another,
+            # and the chain particles -> coordinates -> micrographs is exactly
+            # what the extraction reads to know what to cut.
+            setattr(cls.protImport, coordsName, coords)
+            parts.setCoordinates(Pointer(value=cls.protImport,
+                                         extended=coordsName))
+
+        parts.enableAppend()
+
+        for mic in mics:
+            for index, (x, y, dx, dy) in enumerate(SHIFTS):
+                particle = Particle()
+                particle.setLocation(index + 1, cls.stackFn)
+                coordinate = Coordinate()
+                coordinate.setMicrograph(mic)
+                coordinate.setX(int(round(x * scale)))
+                coordinate.setY(int(round(y * scale)))
+                particle.setCoordinate(coordinate)
+                particle.setMicId(mic.getObjId())
+                transform = Transform()
+                transform.setShifts(dx * scale, dy * scale, 0.0)
+                particle.setTransform(transform)
+                parts.append(particle)
+
+        parts.write()
+        setattr(cls.protImport, 'outputParticles%02d' % cls.setCounter, parts)
+        cls.proj.mapper.store(cls.protImport)
+        cls.proj.mapper.commit()
+
+        return parts
+
+    def runExtraction(self, particles, **kwargs):
+        params = {'inputCoordinates': particles,
+                  'boxSize': BOX,
+                  'doRemoveDust': False,
+                  'doInvert': False,
+                  'micrographsPerBlock': 2,
+                  'numberOfThreads': 4,
+                  'streamingSleepOnWait': 1}
+        params.update(kwargs)
+        prot = self.newProtocol(HermesProtExtractParticles, **params)
+        self.launchProtocol(prot)
+
+        if prot.isFailed():
+            self.fail('the extraction of the particles failed: %s'
+                      % prot.getStatusMessage())
+
+        return prot
+
+    # ------------------------------ MEASUREMENT ------------------------------
+    def centres(self, particles):
+        """ Where inside each box the planted particle is, by item id.
+
+        The brightest pixel of a box cut around the particle is its centre; a box
+        cut somewhere else has the particle off it by exactly that much.
+        """
+        centres = {}
+
+        for particle in particles:
+            index, stack = particle.getLocation()
+
+            with mrcfile.open(stack) as mrc:
+                data = np.array(mrc.data)
+
+            box = data[index - 1] if data.ndim == 3 else data
+            centres[particle.getObjId()] = tuple(
+                int(v) for v in np.unravel_index(np.argmax(box), box.shape))
+
+            # The box has to be big enough for the answer to mean anything.
+            self.assertGreater(box.shape[-1], 4)
+
+        return centres
+
+    def expectedCentres(self, inputSet, boxSize, sampling, applyShifts):
+        """ Where the planted particle must be inside each output box.
+
+        Written from what the input set itself declares about every particle -
+        its coordinate, its shift, the pixels of both - and from nothing else:
+        the position the box is cut at is their sum when the shifts are applied
+        and the coordinate when they are not, and the particle then sits inside
+        the box as far from its centre as the cut was from the particle.
+        """
+        scale = PIXEL_SIZE / sampling
+        blob = (int(BLOB[0] * scale), int(BLOB[1] * scale))
+        centres = {}
+
+        for particle in inputSet:
+            x, y = particle.getCoordinate().getPosition()
+
+            if applyShifts:
+                dx, dy, _ = particle.getTransform().getShifts()
+                cut = (xmippRound(x + dx), xmippRound(y + dy))
+            else:
+                cut = (x, y)
+
+            centres[particle.getObjId()] = (blob[0] - cut[1] - firstIndex(boxSize),
+                                            blob[1] - cut[0] - firstIndex(boxSize))
+
+        return centres
+
+    # -------------------------------- TESTS ----------------------------------
+    def test_cut_at_the_coordinates_and_keep_the_shifts(self):
+        """ The default: the same particles, different pixels. """
+        particles = self.makeParticles()
+        prot = self.runExtraction(particles)
+        output = prot.outputParticles
+
+        self.assertEqual(output.getSize(), len(SHIFTS) * N_MICS)
+        self.assertEqual(self.centres(output),
+                         self.expectedCentres(particles, BOX,
+                                              prot.getOutputSampling(), False))
+        self.assertAlmostEqual(output.getSamplingRate(), PIXEL_SIZE, places=6)
+        self.assertEqual(output.getAlignment(), ALIGN_2D,
+                         'the particles kept their angles, so the set still '
+                         'has an alignment to declare')
+
+        self.assertEqual({p.getObjId() for p in output},
+                         {p.getObjId() for p in particles},
+                         'an output particle carries the number the input knows '
+                         'it by, so that a protocol downstream can find the one '
+                         'it was made from')
+
+        # Cloned because the iteration of a set refills one object on every row:
+        # a dict built out of it would be nine references to the last particle.
+        byId = {p.getObjId(): p.clone() for p in output}
+        # The second particle of the first micrograph: coordinate 54, shift 6.4.
+        particle = byId[2]
+        self.assertEqual(particle.getCoordinate().getPosition(), (54, 48))
+        self.assertAlmostEqual(particle.getTransform().getShifts()[0], 6.4,
+                               places=6)
+        self.assertTrue(prot.getRelations(),
+                        'the output is a transform of the input set')
+
+    def test_cut_at_the_coordinate_plus_the_shift(self):
+        particles = self.makeParticles()
+        prot = self.runExtraction(particles, applyShifts=True)
+        output = prot.outputParticles
+
+        self.assertEqual(self.centres(output),
+                         self.expectedCentres(particles, BOX,
+                                              prot.getOutputSampling(), True))
+        # Every box is now centred on the particle that was planted there, which
+        # is the whole point and is not what the box of the coordinate was.
+        self.assertEqual(set(self.centres(output).values()),
+                         {(-firstIndex(BOX), -firstIndex(BOX))})
+
+    def test_the_coordinate_and_the_shift_still_add_up(self):
+        """ Applying a shift moves the box to the nearest pixel of the
+        micrograph and leaves the rest of it in the particle, so that the
+        coordinate and the shift go on saying where the particle is and the next
+        extraction can do the same again without losing anything on the way.
+        """
+        prot = self.runExtraction(self.makeParticles(), applyShifts=True)
+        byId = {p.getObjId(): p.clone() for p in prot.outputParticles}
+
+        for mic in range(N_MICS):
+            # The second particle of every micrograph: coordinate 54 and a shift
+            # of 6.4, which is 0.4 of a pixel more than the box can be moved by.
+            particle = byId[mic * len(SHIFTS) + 2]
+            x, y = particle.getCoordinate().getPosition()
+            dx, dy, _ = particle.getTransform().getShifts()
+
+            self.assertEqual((x, y), (60, 48))
+            self.assertAlmostEqual(dx, 0.4, places=6)
+            self.assertAlmostEqual(dy, 0.0, places=6)
+            self.assertAlmostEqual(x + dx, 60.4, places=6)
+
+    def test_the_pixels_of_the_input_are_its_own(self):
+        """ A set sampled twice as coarse as the micrographs says where its
+        particles are in its own pixels, and they have to be read back in the
+        finer ones: the boxes land on the same particle all the same.
+        """
+        particles = self.makeParticles(sampling=PIXEL_SIZE * 2)
+        prot = self.runExtraction(particles, applyShifts=True,
+                                  doDownsample=True, downFactor=2.0)
+        output = prot.outputParticles
+
+        self.assertAlmostEqual(prot.getOutputSampling(), PIXEL_SIZE * 2,
+                               places=6)
+        self.assertEqual(self.centres(output),
+                         self.expectedCentres(particles, prot.getExtractBoxSize(),
+                                              prot.getOutputSampling(), True))
+
+    def test_minus_one_is_the_box_the_particles_have(self):
+        """ The edge of the output is the edge of the input, as a physical size:
+        a set of coarse particles re-cut on coarse pixels keeps its edge in
+        pixels, and a set of coarse particles re-cut on fine ones doubles it.
+        """
+        prot = self.runExtraction(self.makeParticles(), boxSize=-1)
+        index, stack = prot.outputParticles.getFirstItem().getLocation()
+
+        with mrcfile.open(stack) as mrc:
+            data = np.array(mrc.data)
+
+        self.assertEqual(data.shape[-2:], (BOX, BOX))
+
+        coarse = self.runExtraction(self.makeParticles(sampling=PIXEL_SIZE * 2),
+                                    boxSize=-1, doDownsample=True,
+                                    downFactor=2.0)
+        self.assertEqual(coarse.getExtractBoxSize(), BOX,
+                         'the same physical box, in the pixels of the output')
+        self.assertAlmostEqual(coarse.getOutputSampling(), PIXEL_SIZE * 2,
+                               places=6)
+
+    def test_it_refuses_particles_without_micrographs(self):
+        """ A set of particles that does not point at the coordinates it came
+        from has nothing to say about which images to cut, and guessing would
+        mean cutting boxes out of someone else's micrographs.
+        """
+        prot = self.newProtocol(HermesProtExtractParticles,
+                                inputCoordinates=self.makeParticles(
+                                    coordinates=False),
+                                boxSize=BOX)
+        self.assertTrue(prot.validate(),
+                        'the run has to be refused, not left to find out')
+
+    def test_it_refuses_shifts_it_cannot_interpret(self):
+        """ A shift is a distance in pixels of something, and a set aligned in
+        3D does not say what that something is.
+        """
+        prot = self.newProtocol(HermesProtExtractParticles,
+                                inputCoordinates=self.makeParticles(
+                                    alignment=ALIGN_3D),
+                                boxSize=BOX, applyShifts=True)
+        self.assertTrue(prot.validate())
 
 
 if __name__ == '__main__':

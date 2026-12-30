@@ -580,11 +580,66 @@ class TestExtractionBinary(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(os.path.getmtime(stack), before)
 
-    def testTheCoordinatesAreReadAsWholeNumbersBecauseXmippDoes(self):
-        # Particle_coords::X is an int in the C++: whatever a picker left in the
-        # fractional part is gone before the box is cut.
+    def runPositions(self, positions, dtype=np.float32, micId=1):
+        """ Cut one micrograph at positions of a chosen type, and say where the
+        boxes ended up. The protocol writes the array; this writes one like it.
+        """
+        import json
+
+        outDir = os.path.join(self.dir, 'fractional_out')
+        stackDir = os.path.join(outDir, 'stacks')
+        coordsFn = os.path.join(self.dir, 'fractional_coords.npy')
+        manifestFn = os.path.join(self.dir, 'fractional_manifest.json')
+        np.save(coordsFn, np.asarray(positions, dtype=dtype))
+
+        with open(manifestFn, 'w') as f:
+            json.dump({'coordinates': coordsFn,
+                       'micrographs': [{'id': micId,
+                                        'filename': self.micrographs[micId][0],
+                                        'offset': 0,
+                                        'count': len(positions)}]}, f)
+
+        code = self.binary.main(['--manifest', manifestFn,
+                                 '--output-dir', outDir,
+                                 '--stack-dir', stackDir,
+                                 '--box-size', '20', '--dust', '0',
+                                 '--overwrite'])
+
+        return code, self.readStack(stackDir, micId)[0]
+
+    def testAPositionReachesTheCutAsItWasWritten(self):
+        """ The manifest is not somewhere to round a position on the way.
+
+        A coordinate arrives whole because the protocol truncated it the way
+        xmipp truncates one (Particle_coords::X is an int in the C++), and a
+        position with a shift folded into it arrives with its fraction because
+        that fraction is where the particle is.
+        """
         self.assertEqual(self.binary.entryCoordinates(
-            {'coordinates': [[3.7, 4.2]]}, None).tolist(), [[3, 4]])
+            {'coordinates': [[3.7, 4.2]]}, None).tolist(), [[3.7, 4.2]])
+
+        fn = os.path.join(self.dir, 'as_written.npy')
+        np.save(fn, np.array([[60.5, 60.25]], dtype=np.float32))
+        entry = {'id': 1, 'filename': 'x', 'offset': 0, 'count': 1}
+        self.assertEqual(self.binary.entryCoordinates(
+            entry, np.load(fn)).tolist(), [[60.5, 60.25]])
+
+    def testAFractionalPositionIsCutWhereItRoundsTo(self):
+        """ One rounding, and it is the cut's: xmippRound, away from zero. """
+        for fraction in (0.4, 0.49):
+            with self.subTest(fraction=fraction):
+                _, whole = self.runPositions([[60.0, 60.0]])
+                _, below = self.runPositions([[60.0 + fraction, 60.0 + fraction]])
+                self.assertTrue(np.array_equal(whole, below),
+                                'a position just under the half rounds to the '
+                                'same pixel and must cut the same box')
+
+        _, above = self.runPositions([[60.6, 60.6]])
+        _, next_ = self.runPositions([[61.0, 61.0]])
+        self.assertTrue(np.array_equal(above, next_),
+                        'truncating on the way would have cut the box of 60')
+        _, whole = self.runPositions([[60.0, 60.0]])
+        self.assertFalse(np.array_equal(whole, above))
 
 
 # ---------------------------------------------------------------------------
