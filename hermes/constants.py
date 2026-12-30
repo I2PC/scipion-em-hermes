@@ -57,6 +57,47 @@ DEFAULT_SIGMA_STEP = 0.5         # step between the sigmas of the search
 DEFAULT_GAIN_ITERATIONS = 1      # correction, apply, correct again
 
 # ---------------------------------------------------------------------------
+# Defaults of the particle extraction
+# ---------------------------------------------------------------------------
+#: micrographs handed to the extraction program in one call, and therefore
+#: extracted by one step of the protocol.
+DEFAULT_MICROGRAPHS_PER_BLOCK = 4
+#: threads the extraction program uses for the micrographs of its block; the
+#: steps themselves are parallelised by the protocol.
+DEFAULT_THREADS_PER_BLOCK = 1
+#: how far a pixel must be from the median of its micrograph, in robust
+#: standard deviations (median absolute deviations scaled to them), to be taken
+#: for dust. Five is a spike on any micrograph; two starts eating the ice.
+DEFAULT_DUST_THRESHOLD = 5.0
+#: pixels the extraction program lets itself hold at a time, per micrograph.
+DEFAULT_MEMORY_CHUNK_MB = 128
+
+# ---------------------------------------------------------------------------
+# Data types the particle stacks may be written as
+# ---------------------------------------------------------------------------
+DT_FLOAT32 = 'float32'
+DT_FLOAT16 = 'float16'
+#: the order is the order of the choice offered to the user, and the first is
+#: the default: a normalized particle is a number of the order of one, and the
+#: half of a float carries the four significant digits a micrograph is worth
+#: while halving the disk the particles take.
+OUTPUT_DTYPES = [DT_FLOAT16, DT_FLOAT32]
+DEFAULT_OUTPUT_DTYPE = DT_FLOAT16
+
+# ---------------------------------------------------------------------------
+# Results of the extraction binary (relative to the protocol extra dir)
+# ---------------------------------------------------------------------------
+EXTRACT_DIR = 'extraction'
+#: the stacks live apart from the results, so that the disk of a run can be
+#: cleaned without losing what was measured.
+STACK_DIR = 'stacks'
+#: one json per micrograph, the contract between the binary and the protocol:
+#: a micrograph that has its json is not extracted again, which is what makes
+#: Continue cheap here as it is in the dose analysis.
+EXTRACT_FILE_PATTERN = 'micrograph_%06d.json'
+STACK_FILE_PATTERN = 'micrograph_%06d.mrcs'
+
+# ---------------------------------------------------------------------------
 # Results of the dose analysis binary (relative to the protocol extra dir)
 # ---------------------------------------------------------------------------
 DOSE_DIR = 'dose'
@@ -108,6 +149,16 @@ ATTR_GAIN_STD = '_GAIN_STD'
 ATTR_GAIN_MIN = '_GAIN_MIN'
 ATTR_GAIN_MAX = '_GAIN_MAX'
 ATTR_GAIN_BACKEND = '_GAIN_BACKEND'
+
+# ---------------------------------------------------------------------------
+# Metadata added to the extracted particles (the same name xmipp gives to the
+# average intensity of the box, so the star conversions carry it to relion)
+# ---------------------------------------------------------------------------
+ATTR_LOCAL_AVERAGE = '_LOCAL_AVERAGE'
+
+#: how many coordinates a micrograph must have to be worth a bar of its own in
+#: the plot of the extraction
+EXTRACT_PLOT = 'extraction_plot.png'
 
 
 def doseResultPath(*paths):

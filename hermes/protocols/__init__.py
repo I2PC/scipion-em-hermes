@@ -9,5 +9,6 @@
 # *
 # ******************************************************************************
 
+from .protocol_extract_particles import HermesProtExtractParticles
 from .protocol_movie_dose_analysis import HermesProtMovieDoseAnalysis
 from .protocol_movie_gain import HermesProtMovieGain

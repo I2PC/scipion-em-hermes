@@ -42,3 +42,39 @@
   code. Without the environment the programs run with the interpreter of Scipion.
 * Viewer of the estimated / oriented / residual gains and of the gain dispersion
   plot.
+* Extract particles protocol (HermesProtExtractParticles): cuts the particles of
+  a set of coordinates out of their micrographs - dust removal, Fourier
+  downsampling, contrast inversion and ramp normalization, all of it in one call
+  of hermes/bin/hermes_extract_particles.py per block of micrographs and in
+  memory, so no intermediate micrograph is ever written. Streaming: a micrograph
+  is extracted the first time it arrives with coordinates and its particles are
+  published as the blocks finish, so the extraction runs side by side with the
+  picking. Blocks are independent and their steps run in parallel; inside a block
+  the program can use threads per micrograph.
+* What it does differently from the xmipp protocol it derives from, and why:
+  coordinates whose box does not fit in the micrograph are dropped instead of
+  written blank (a blank box keeps a stack slot and a row of the output for a
+  particle that does not exist); there is no phase flipping, so no CTF is needed
+  to extract; the normalization is always the ramp one; the variance and Gini
+  scores are not computed; and the dust comes out BEFORE the Fourier
+  downsampling rather than after, because a spike that survives into the spectrum
+  is no longer removed but spread over the whole downsampled image.
+* Dust is found with a robust criterion (a pixel beyond N deviations of the
+  median, the spread estimated from the median absolute deviation, N asked to
+  the user and 5 by default) rather than by reproducing xmipp's mean plus five
+  standard deviations: a threshold drawn from the mean and the standard deviation
+  is drawn by the dust it is supposed to find. The parity with xmipp is therefore
+  claimed for the downsample, the cut, the inversion and the normalization - all
+  verified against the real xmipp programs at the precision of the float32 files
+  they write - and deliberately not for the dust.
+* The stacks are written as MRC float16 by default, with float32 offered: half
+  precision holds the four significant digits a micrograph is worth in half the
+  bytes, and the normalization that always follows leaves the particles of the
+  order of one. The coordinates are handed to the program as one int32 .npy in
+  the tmp directory of the run, which is both the fastest way to hand over half a
+  million of them and the only one that keeps them whole (xmipp stores a
+  coordinate in an int).
+* Fix in the three streaming protocols: the transform relation of an output set
+  was defined before the set was stored in the mapper, where it has no id yet, so
+  the first publish of a run died with "Before adding a relation, the object
+  should be stored in mapper". The relation is defined after the set is stored.
