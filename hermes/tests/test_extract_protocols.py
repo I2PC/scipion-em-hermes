@@ -52,8 +52,8 @@ try:
     from pyworkflow.object import Pointer, Set
     from pyworkflow.tests import BaseTest, setupTestProject
     from pwem.constants import ALIGN_2D, ALIGN_3D
-    from pwem.objects import (Coordinate, Particle, SetOfCoordinates,
-                              SetOfParticles, Transform)
+    from pwem.objects import (CTFModel, Coordinate, Particle, SetOfCTF,
+                              SetOfCoordinates, SetOfParticles, Transform)
     from pwem.protocols import ProtImportMicrographs
 except ImportError:  # pragma: no cover - outside a Scipion installation
     raise unittest.SkipTest('the protocol tests need a Scipion installation')
@@ -173,6 +173,49 @@ class TestExtractParticles(BaseTest):
                 coordinate.setMicrograph(mic)
                 coords.append(coordinate)
 
+    @classmethod
+    def makeCTF(cls, empty=False):
+        """ A set of CTF models of the imported micrographs, in the project.
+
+        The CTF parameters belong to the micrographs - one model per
+        micrograph - which is why a particle finds the contrast transfer of
+        the image it was cut from through its micrograph and not through
+        itself. The set is registered as an output of the import protocol, the
+        same way the coordinates are, which is what gives it a place in the
+        project database and lets a protocol point at it.
+        """
+        cls.setCounter += 1
+        fn = cls.protImport._getPath('ctf_%02d.sqlite' % cls.setCounter)
+
+        if exists(fn):
+            os.remove(fn)
+
+        mics = cls.protImport.outputMicrographs
+        ctfSet = SetOfCTF(filename=fn)
+
+        if not empty:
+            ctfSet.enableAppend()
+
+            for index, mic in enumerate(mics):
+                ctf = CTFModel()
+                ctf.setMicrograph(mic)
+                # A different defocus on every micrograph, so that a test can
+                # tell the CTF of the micrograph a particle was cut from from
+                # any other one's, rather than being satisfied by any CTF at
+                # all.
+                ctf.setDefocusU(50.0 + index)
+                ctf.setDefocusV(55.0 + index)
+                ctfSet.append(ctf)
+
+        ctfSet.setStreamState(Set.STREAM_CLOSED)
+        ctfSet.write()
+
+        setattr(cls.protImport, 'outputCTF%02d' % cls.setCounter, ctfSet)
+        cls.proj.mapper.store(cls.protImport)
+        cls.proj.mapper.commit()
+
+        return ctfSet
+
     def runExtraction(self, coords, **kwargs):
         params = {'inputCoordinates': coords,
                   'boxSize': BOX,
@@ -236,6 +279,80 @@ class TestExtractParticles(BaseTest):
 
         with mrcfile.open(stack) as mrc:
             self.assertEqual(mrc.data.dtype, np.float32)
+
+    def test_output_declares_the_ctf_when_given(self):
+        """ With a set of CTF models, every particle carries the CTF of the
+        micrograph it was cut from, the set says it has CTF, and the CTF is a
+        declared source of the output - which is how a protocol downstream, or
+        the CTF viewer, reads the contrast transfer of a particle.
+        """
+        ctfSet = self.makeCTF()
+        # Iterating a set reuses one object per row, so the models are read out
+        # of it once, as copies, to be compared against afterwards.
+        byMic = {c.getMicrograph().getObjId(): c.clone() for c in ctfSet}
+        prot = self.runExtraction(self.makeCoordinates(), inputCTF=ctfSet)
+        particles = prot.outputParticles
+
+        self.assertTrue(particles.hasCTF(),
+                        'the set was given the CTF, so it must say it has '
+                        'them')
+        self.assertTrue(prot.getRelations(),
+                        'the CTF is a declared source of the output')
+        self.assertTrue(particles.getFirstItem().hasCTF(),
+                        'a set that declares a CTF its particles do not carry '
+                        'shows no CTF column at all: the columns a set is made '
+                        'of are decided by what its items hold')
+
+        for particle in particles:
+            own = byMic[particle.getMicId()]
+            particleCtf = particle.getCTF()
+
+            self.assertAlmostEqual(particleCtf.getDefocusU(),
+                                   own.getDefocusU(),
+                                   msg='the particle must carry the defocus of '
+                                       'the micrograph it was cut from, not of '
+                                       'another one')
+            self.assertAlmostEqual(particleCtf.getDefocusV(),
+                                   own.getDefocusV())
+            # The CTF is anchored to a micrograph, which is the second of the
+            # two columns an xmipp particle has and a hermes one did not. Its
+            # own id is not among what comes back out of the database - a
+            # nested object has no row of its own - so the particle is the one
+            # asked which micrograph it came from.
+            self.assertIsNotNone(particleCtf.getMicrograph(),
+                                 'the CTF of a particle belongs to a '
+                                 'micrograph')
+
+        # The input is read, not used: a model that came out of the run changed
+        # is a model that was handed to the particles as it was being filled in.
+        for ctf in ctfSet:
+            self.assertAlmostEqual(ctf.getDefocusU(),
+                                   byMic[ctf.getMicrograph().getObjId()]
+                                   .getDefocusU())
+
+    def test_output_has_no_ctf_by_default(self):
+        """ The CTF is optional: with none given the particles carry no CTF
+        information and the run is exactly what it was before.
+        """
+        prot = self.runExtraction(self.makeCoordinates())
+        particles = prot.outputParticles
+
+        self.assertFalse(particles.hasCTF(),
+                         'with no CTF given the particles carry none')
+        self.assertFalse(particles.getFirstItem().hasCTF(),
+                         'and nothing is smuggled into the items either')
+
+    def test_it_refuses_an_empty_ctf_set(self):
+        """ An empty set of CTF models would make the particles declare a CTF
+        they do not have, which is worse than no CTF at all.
+        """
+        prot = self.newProtocol(HermesProtExtractParticles,
+                                inputCoordinates=self.makeCoordinates(),
+                                inputCTF=self.makeCTF(empty=True),
+                                boxSize=BOX)
+        self.assertTrue(prot.validate(),
+                        'the run has to be refused, not left to declare a CTF '
+                        'that is not there')
 
     def test_default_box_comes_from_the_coordinates(self):
         """ -1 means the box of the coordinates times 1.5, rounded to an even

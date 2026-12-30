@@ -220,6 +220,17 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
                            'Left unset, the particles are cut where their '
                            'coordinates are and keep their shifts, scaled to '
                            'the sampling of the output.')
+        form.addParam('inputCTF', params.PointerParam, allowsNull=True,
+                      pointerClass='SetOfCTF',
+                      label='CTF models',
+                      help='Optional. The CTF parameters to give the extracted '
+                           'particles, one model per micrograph. When given, '
+                           'each particle carries a copy of the model of the '
+                           'micrograph it was cut out of, which is where a '
+                           'downstream protocol or the CTF viewer reads the '
+                           'contrast transfer of a particle from. Leave it '
+                           'empty to extract the particles without any CTF '
+                           'information.')
         form.addParam('boxSize', params.IntParam, default=-1, important=True,
                       label='Box size',
                       help='Edge of the extracted particles, in pixels of the '
@@ -474,6 +485,14 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
             outputSet.write()
             self._store(outputSet)
 
+            if self._useCTF():
+                # The CTF is a declared source of the output, the same way the
+                # input coordinates are: the parameters belong to the
+                # micrographs, and this is what points the output set at them,
+                # so that downstream finds the contrast transfer of a particle
+                # through the micrograph it was cut from.
+                self._defineSourceRelation(self.inputCTF, outputSet)
+
         if self.insertedMicIds and not self.totalParticles:
             raise Exception('No particle could be extracted from any of the '
                             '%d micrographs, see the errors above. Continue '
@@ -639,6 +658,7 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
         inputSet = self._openInputSet()
         boxScale = self.getBoxScale()
         applyShifts = self._mustApplyShifts()
+        ctfByMic = self._ctfByMicrograph()
 
         for micId in toPublish:
             mic = self._inputMicrographs().getItem('id', micId)
@@ -669,11 +689,17 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
                     self.failedMicIds.add(micId)
                     continue
 
+                if ctfByMic and micId not in ctfByMic:
+                    self.warning('Micrograph %d has no CTF in the given set, '
+                                 'so the particles cut out of it carry none.'
+                                 % micId)
+
                 stack = os.path.abspath(self._getStackPath(micId))
                 batch = [self._makeParticle(items[number], index + 1, stack,
                                             micId,
                                             result['localAverage'][index],
-                                            boxScale, applyShifts)
+                                            boxScale, applyShifts,
+                                            ctfByMic.get(micId))
                          for index, number in enumerate(kept)]
 
             # A micrograph whose every coordinate fell outside of it has
@@ -696,7 +722,7 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
                   % (self.totalParticles, len(self.publishedMicIds)))
 
     def _makeParticle(self, source, location, stack, micId, localAverage,
-                      scale, applyShifts):
+                      scale, applyShifts, ctf=None):
         """ The item of the output that one row of the input becomes.
 
         A coordinate lends its position and nothing else, and the particle that
@@ -705,6 +731,12 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
         extracting a set again is meant to hand back the same set with different
         pixels, and only the position and the shift are rewritten. They are the
         two things an extraction has an opinion about.
+
+        The CTF of the micrograph the box was cut out of, when one is given, is
+        handed to the particle as its own: that is where a refinement, a
+        CTF correction or the CTF viewer reads the defocus of a particle from,
+        and a set that only declares that it has CTF without carrying it is a
+        promise nothing keeps.
         """
         cut = self._cutPosition(source, scale, applyShifts)
 
@@ -734,6 +766,14 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
         particle.setLocation(location, stack)
         particle.setCoordinate(coordinate)
         particle.setMicId(micId)
+
+        # A clone of the model, not the one handed in: a micrograph is cut into
+        # as many particles as it has coordinates, and they are objects that must
+        # not be made of the same one, because whatever a protocol downstream
+        # writes through a particle would otherwise appear in all of them.
+        if ctf is not None:
+            particle.setCTF(ctf.clone())
+
         particle.setSamplingRate(self.getOutputSampling())
         setAttribute(particle, ATTR_LOCAL_AVERAGE, localAverage)
 
@@ -901,6 +941,44 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
         shifts to apply there is nothing to apply, whatever was asked.
         """
         return bool(self.applyShifts.get()) and self._hasShifts()
+
+    def _useCTF(self):
+        """ Whether the extracted particles are to carry CTF.
+
+        The CTF is an optional input: when it is given, the output set says it
+        has CTF, and each particle carries the CTF model of the micrograph it
+        was cut out of, which is what a protocol downstream - or the CTF
+        viewer - reads the contrast transfer from. Absent, the set is cut
+        without any CTF information and is exactly what it was before.
+        """
+        return self.inputCTF.get() is not None
+
+    def _ctfByMicrograph(self):
+        """ {micrograph id: CTFModel} of the given CTF models, {} when
+        there is none.
+
+        Read once per publish, so that a CTF that arrives for a micrograph
+        after an earlier block is still found when that micrograph is cut.
+
+        The models are kept as copies, which is not the caution it sounds like:
+        iterating a set hands back one and the same object over and over, filled
+        with the next row each time, so what a dict of the rows would otherwise
+        hold is one model read three times - the last micrograph's, for every
+        micrograph. Copies are the only way the key and the value go on belonging
+        to each other.
+        """
+        if not self._useCTF():
+            return {}
+
+        ctfByMic = {}
+
+        for ctf in self.inputCTF.get():
+            mic = ctf.getMicrograph()
+
+            if mic is not None:
+                ctfByMic[mic.getObjId()] = ctf.clone()
+
+        return ctfByMic
 
     def _inputMicrographs(self):
         """ The micrographs the particles are cut from: the ones the
@@ -1209,7 +1287,7 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
         particles = SetOfParticles(filename=self._getPath('particles.sqlite'))
         particles.copyInfo(self._inputMicrographs())
         particles.setSamplingRate(self.getOutputSampling())
-        particles.setHasCTF(False)
+        particles.setHasCTF(self._useCTF())
 
         if self._fromParticles():
             inputParticles = self.getCoords()
@@ -1247,6 +1325,13 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
                              else 'coordinates'))
 
             return errors
+
+        ctfSet = self.inputCTF.get()
+
+        if ctfSet is not None and not len(ctfSet):
+            errors.append('The CTF models are given, but the set is empty, so '
+                          'the particles would declare a CTF they do not '
+                          'have.')
 
         if self._fromParticles():
             errors.extend(self._validateParticles())
@@ -1372,5 +1457,10 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
             messages.append('\nThe boxes were cut at the coordinate of each '
                             'input particle and their shifts were kept, scaled '
                             'to the sampling of the output.')
+
+        if self._useCTF():
+            messages.append('\nEach particle carries the CTF model of the '
+                            'micrograph it was cut out of, from the given set '
+                            'of CTF models.')
 
         return messages

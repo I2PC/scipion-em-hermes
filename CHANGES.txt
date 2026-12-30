@@ -91,6 +91,17 @@
   particles have, which is the same physical box. The positions are handed to the
   program in a float .npy when the shifts are applied, so that the fraction of a
   shift survives to the cut instead of being truncated away.
+* The extraction takes an optional CTF, a set of CTF models, one per
+  micrograph: the extracted particles are the same boxes, but each of them now
+  carries a copy of the model of the micrograph it was cut out of, the output
+  set declares that it has CTF, and the models are declared a source of the
+  output - the same three things the core extraction does, and what makes a
+  refinement, a CTF correction or the CTF viewer find the contrast transfer of a
+  particle instead of reporting that the set has none. A set that only declares
+  the CTF without carrying it shows no CTF column at all, since the columns of a
+  set are decided by what its items hold. A micrograph without a model in the
+  given set is reported and its particles are cut without one. Left out, the
+  particles carry no CTF information and the run is exactly what it was before.
 * Fix in the three streaming protocols: the transform relation of an output set
   was defined before the set was stored in the mapper, where it has no id yet, so
   the first publish of a run died with "Before adding a relation, the object
