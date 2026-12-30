@@ -16,6 +16,7 @@ written the way the C++ writes them: no vectorization, no cleverness, the
 upper_bound and the border tests spelled out. If the two disagree, hermes is
 wrong (except where the module docstring says it is deliberately not the same).
 """
+import json
 import unittest
 
 import numpy as np
@@ -506,11 +507,68 @@ class TestOrientation(unittest.TestCase):
 
         self.assertEqual(oriented.shape, estimated.shape)
         self.assertEqual(set(decision), {'correlation', 'rotations', 'mirror',
-                                         'shift', 'inverted'})
+                                         'shift', 'inverted', 'candidates'})
 
     def testFoldingShiftsHalfTheImage(self):
         self.assertEqual(gc._foldShift(3, 10), 3)
         self.assertEqual(gc._foldShift(8, 10), -2)
+
+
+class TestOrientationReport(unittest.TestCase):
+    """ The table of the eight and the winner, as Xmipp prints them. """
+
+    def setUp(self):
+        rng = np.random.default_rng(27)
+        self.estimated = rng.normal(size=(40, 40))
+
+    def testEveryCandidateIsMeasured(self):
+        external = self._externalFor(rotations=3, mirror=True)
+        _, decision = gc.matchOrientation(external, self.estimated)
+        candidates = decision['candidates']
+
+        self.assertEqual(len(candidates), 8)
+        self.assertEqual({(c['rotations'], c['mirror']) for c in candidates},
+                         {(r, m) for m in (False, True) for r in range(4)})
+
+        winner = max(candidates, key=lambda c: abs(c['correlation']))
+        self.assertEqual(winner['correlation'], decision['correlation'])
+        self.assertEqual((winner['rotations'], winner['mirror']),
+                         (decision['rotations'], decision['mirror']))
+        # json friendly: the protocol reads the table back from a file
+        json.dumps(decision)
+
+    def testTheReportReadsLikeXmipp(self):
+        decision = {'correlation': 0.0620601, 'rotations': 3, 'mirror': True,
+                    'shift': (0, 0), 'inverted': False,
+                    'candidates': [
+                        {'correlation': 0.002726, 'rotations': 0,
+                         'mirror': False},
+                        {'correlation': 0.0620601, 'rotations': 3,
+                         'mirror': True}]}
+        report = gc.orientationReport(decision)
+
+        self.assertEqual(report.splitlines()[:2],
+                         ['Estimating best orientation',
+                          'Rotation     Horizontal mirror Correlation'])
+        self.assertIn('0            0                 0.002726', report)
+        self.assertIn('270          1                 0.062060', report)
+        self.assertIn('Best correlation: 0.062060', report)
+        self.assertIn('Rotation angle: 270', report)
+        self.assertIn('Horizontal mirror: True', report)
+
+    def testTheReportSurvivesAnOlderJson(self):
+        # A decision written before the table existed still gets its winner.
+        report = gc.orientationReport({'correlation': -0.5, 'rotations': 1,
+                                       'mirror': False, 'inverted': True})
+
+        self.assertNotIn('Rotation     Horizontal mirror', report)
+        self.assertIn('Rotation angle: 90', report)
+        self.assertIn('Horizontal mirror: False', report)
+
+    def _externalFor(self, rotations=0, mirror=False):
+        candidate = np.rot90(self.estimated, -rotations)
+
+        return np.fliplr(candidate) if mirror else candidate
 
 
 class TestInvertAndNormalize(unittest.TestCase):

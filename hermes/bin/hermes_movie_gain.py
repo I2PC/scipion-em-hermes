@@ -460,6 +460,7 @@ def runMatch(args):
     if args.stats:
         writeJson(args.stats, decision)
 
+    print(gc.orientationReport(decision))
     print('hermes: external gain oriented as %s (%s, correlation %.4f).'
           % (args.output, describeDecision(decision),
              decision['correlation']))

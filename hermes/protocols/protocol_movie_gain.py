@@ -74,7 +74,7 @@ from ..constants import (ATTR_GAIN_BACKEND, ATTR_GAIN_MAX, ATTR_GAIN_MEAN,
                          GAIN_DIR, GAIN_FILE_PATTERN, GAIN_PLOT,
                          GAIN_SETUP_FILE, GAIN_STATS_PATTERN, ORIENTED_GAIN_FILE,
                          READERS, READER_VITRIO, RESIDUAL_DIR)
-from ..gaincore import jaxIsInstalled
+from ..gaincore import jaxIsInstalled, orientationReport
 from ..plots import plotGainDispersion
 
 GAIN_SCRIPT = 'hermes_movie_gain.py'
@@ -402,6 +402,12 @@ class HermesProtMovieGain(ProtStreamingBase, EMProtocol):
                            _abs(orientedFn), _abs(statsFn)),
                         env=Plugin.getEnviron())
                     setup['orientation'] = self._readJson(statsFn)
+
+                    if setup['orientation']:
+                        # The table of the eight candidates and the winner, in
+                        # the words of xmipp_movie_gain_orient, so the log of
+                        # the run says what it decided and how sure it was.
+                        self.info(orientationReport(setup['orientation']))
 
             source = orientedFn or externalFn or estimatedFn
 

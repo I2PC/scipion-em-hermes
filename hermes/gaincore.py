@@ -727,13 +727,15 @@ def matchOrientation(external, estimated):
     the negative one.
 
     :returns: (oriented gain as float32, decision as a json friendly dict with
-              correlation, rotations, mirror, shift (row, col) and inverted).
+              correlation, rotations, mirror, shift (row, col), inverted and
+              the correlation of every candidate in candidates).
     """
     estimated = np.asarray(estimated, dtype=np.float64)
     external = np.asarray(external, dtype=np.float64)
 
     targetFtConj = spectrum(estimated)
     best = {'correlation': 0.0, 'rotations': 0, 'mirror': False, 'shift': (0, 0)}
+    candidates = []
     placed = False
 
     def candidateOf(rotations, mirror):
@@ -757,20 +759,28 @@ def matchOrientation(external, estimated):
             correlation = _crossCorrelation(candidateOf(rotations, mirror),
                                             targetFtConj)
 
-            for position, value in ((np.unravel_index(np.argmin(correlation),
-                                                      correlation.shape),
-                                     float(correlation.min())),
-                                    (np.unravel_index(np.argmax(correlation),
-                                                      correlation.shape),
-                                     float(correlation.max()))):
-                if abs(value) <= abs(best['correlation']):
-                    continue
+            # What this candidate is worth is its strongest peak, whichever end
+            # of the spectrum it sits at; the table of the eight is what the
+            # Xmipp program prints, and it is worth keeping: a run that decides
+            # on 0.06 with the runner-up at 0.05 is a weaker statement than one
+            # that decides on 0.06 with the runner-up at 0.01.
+            peaks = [(float(correlation.min()),
+                      np.unravel_index(np.argmin(correlation), correlation.shape)),
+                     (float(correlation.max()),
+                      np.unravel_index(np.argmax(correlation), correlation.shape))]
+            value, position = max(peaks, key=lambda peak: abs(peak[0]))
+            candidates.append({'correlation': value,
+                               'rotations': int(rotations),
+                               'mirror': bool(mirror)})
 
-                best = {'correlation': value,
-                        'rotations': int(rotations),
-                        'mirror': bool(mirror),
-                        'shift': (int(_foldShift(position[0], correlation.shape[0])),
-                                  int(_foldShift(position[1], correlation.shape[1])))}
+            if abs(value) <= abs(best['correlation']):
+                continue
+
+            best = {'correlation': value,
+                    'rotations': int(rotations),
+                    'mirror': bool(mirror),
+                    'shift': (int(_foldShift(position[0], correlation.shape[0])),
+                              int(_foldShift(position[1], correlation.shape[1])))}
 
     oriented = candidateOf(best['rotations'], best['mirror'])
 
@@ -786,11 +796,40 @@ def matchOrientation(external, estimated):
 
     decision = dict(best)
     decision['inverted'] = best['correlation'] < 0
+    decision['candidates'] = candidates
 
     if decision['inverted']:
         oriented = invertArray(oriented)
 
     return oriented.astype(DTYPE), decision
+
+
+def orientationReport(decision):
+    """ The orientation decision as xmipp_movie_gain_orient prints it.
+
+    The table of the eight candidates and the winner, in the words of the C++
+    program, so a run of this plugin and a run of Xmipp can be read side by
+    side. Works on the json of a finished match, which is what the protocol
+    holds; a decision without the table (an json of an older run) still gets
+    its winner.
+    """
+    lines = ['Estimating best orientation']
+
+    if decision.get('candidates'):
+        lines.append('%-12s %-17s %s'
+                     % ('Rotation', 'Horizontal mirror', 'Correlation'))
+
+    for candidate in decision.get('candidates') or []:
+        lines.append('%-12d %-17d %.6f'
+                     % (90 * candidate['rotations'],
+                        int(candidate['mirror']),
+                        candidate['correlation']))
+
+    lines.append('Best correlation: %.6f' % decision['correlation'])
+    lines.append('Rotation angle: %d' % (90 * decision['rotations']))
+    lines.append('Horizontal mirror: %s' % bool(decision['mirror']))
+
+    return '\n'.join(lines)
 
 
 def normalizeGain(gain):
