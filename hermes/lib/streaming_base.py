@@ -1,0 +1,408 @@
+# ******************************************************************************
+# *
+# * Authors:     Carlos Oscar Sorzano (coss@cnb.csic.es)
+# *
+# * GNU General Public License v3 (GPLv3)
+# *
+# *  All comments concerning this program package may be sent to the
+# *  e-mail address 'scipion@cnb.csic.es'
+# *
+# ******************************************************************************
+""" The machinery a streaming protocol shares.
+
+ A streaming protocol reads a set that is still growing while the protocol
+ that produces it runs, and it releases its output while it lives rather than
+ at the end. Three things make that work:
+
+ * the input is watched with a watermark of item ids instead of reading the
+   whole set over and over, so the cost of a poll is the new items, not the
+   dataset;
+ * once the producer closes, the set cannot grow any more, and the protocol
+   reconciles the ids it still sees against the size the set declares,
+   refusing to wait forever for rows that never come;
+ * an output set is either created from the input's own class (a set of
+   particles in, a set of particles out) or reused when it is already an
+   attribute of the protocol, which is what lets a Continue find the outputs
+   it already wrote.
+
+ The trigger data protocol is the user of this; the dose and gain protocols
+ predate it and carry their own, older streaming code.
+"""
+import pyworkflow.protocol.constants as cons
+
+
+class HermesStreamingBase:
+    """ Backend-agnostic streaming helpers. """
+
+    # How many polls a closed producer may keep showing exactly the same
+    # incomplete view before the protocol gives up on it.
+    TERMINAL_STALL_POLLS = 10
+
+    # ------------------------------ INPUT -----------------------------------
+    def _streamingMustStop(self):
+        """ True when the generator has to abandon its polling loop.
+
+        A failed step makes pyworkflow mark the protocol FAILED and the
+        executor break out of its own loop - and then join every running
+        thread, the generator's among them. A generator that keeps polling is
+        never joined, so the whole run hangs with nothing left to do. The
+        same applies once the run has been aborted.
+        """
+        status = getattr(self, 'status', None)
+        value = status.get() if hasattr(status, 'get') else status
+
+        return value in (cons.STATUS_FAILED, cons.STATUS_ABORTED)
+
+    @staticmethod
+    def _loadLogicalSet(pointer):
+        """ Load and return the logical Set referenced by a pointer. """
+        inputSet = pointer.get()
+        inputSet.loadAllProperties()
+
+        return inputSet
+
+    def _discoverIdsAfter(self, inputSet, lastId):
+        """ Ids of the input above the current watermark, and the new one. """
+        try:
+            ids = list(inputSet.getUniqueValues('id', where='id > %d' % lastId))
+        except NotImplementedError:
+            ids = [itemId for itemId in inputSet.getUniqueValues('id')
+                   if itemId > lastId]
+        ids = sorted(ids)
+
+        if ids:
+            lastId = max(ids)
+
+        return ids, lastId
+
+    def _hasActiveStreamingWork(self):
+        """ Whether something is still in flight for this protocol.
+
+        Work in flight is progress, however long it takes, so it must never
+        be counted towards a terminal stall. A protocol that does not know
+        how to answer this says so by returning True, which simply means the
+        stall detector stays out of its way.
+        """
+        return True
+
+    def _recordTerminalProgress(self, inputSet, knownIds, watermarkAttr,
+                                terminalConsistent):
+        """ Refuse to poll forever for rows that are never coming.
+
+        A producer can close declaring more items than the consumer can see,
+        and usually the rest turn up a moment later. When they do not - the
+        declared size, what is known, and the watermark all stay exactly as
+        they were, poll after poll, with nothing in flight - the protocol
+        would otherwise sit there RUNNING for the rest of time. Say what is
+        missing and fail instead.
+        """
+        if terminalConsistent:
+            self._terminalStallSignature = None
+            self._terminalStallCount = 0
+
+            return
+
+        if self._hasActiveStreamingWork():
+            self._terminalStallCount = 0
+
+            return
+
+        signature = (inputSet.getSize(), len(knownIds),
+                     getattr(self, watermarkAttr, 0))
+
+        if signature == getattr(self, '_terminalStallSignature', None):
+            self._terminalStallCount = getattr(
+                self, '_terminalStallCount', 0) + 1
+        else:
+            self._terminalStallSignature = signature
+            self._terminalStallCount = 1
+
+        if self._terminalStallCount >= self.TERMINAL_STALL_POLLS:
+            raise RuntimeError(
+                "The input stream closed declaring %d items but only %d "
+                "are visible, and that has not changed in %d polls with "
+                "nothing left to process. Refusing to wait for rows that "
+                "are not coming."
+                % (inputSet.getSize(), len(knownIds),
+                   self._terminalStallCount))
+
+    def _reconcileClosedStreamIds(self, inputSet, discoveredIds, knownIds,
+                                  producerClosed, watermarkAttr='_lastInputId'):
+        """ Recover late-visible ids only during terminal reconciliation. """
+        discoveredIds = list(discoveredIds)
+
+        if not producerClosed:
+            return discoveredIds, True
+
+        expectedSize = inputSet.getSize()
+        knownIds = set(knownIds)
+        visibleKnownIds = knownIds.union(discoveredIds)
+
+        if len(visibleKnownIds) >= expectedSize:
+            self._recordTerminalProgress(inputSet, visibleKnownIds,
+                                         watermarkAttr, True)
+
+            return discoveredIds, True
+
+        reconciledIds = list(inputSet.getUniqueValues('id'))
+
+        if reconciledIds:
+            setattr(
+                self,
+                watermarkAttr,
+                max(
+                    getattr(self, watermarkAttr, 0),
+                    max(reconciledIds),
+                ),
+            )
+
+        visibleIds = set(discoveredIds)
+        visibleIds.update(reconciledIds)
+
+        newIds = [itemId
+                  for itemId in sorted(visibleIds)
+                  if itemId not in knownIds]
+
+        reconciledKnownIds = knownIds.union(visibleIds)
+        terminalConsistent = (len(reconciledKnownIds) >= expectedSize)
+
+        self._recordTerminalProgress(inputSet, reconciledKnownIds,
+                                     watermarkAttr, terminalConsistent)
+
+        return newIds, terminalConsistent
+
+    # ------------------------------ ITEMS -----------------------------------
+    @staticmethod
+    def _cloneLogicalSetItem(item):
+        clone = getattr(item, 'clone', None)
+
+        return clone() if callable(clone) else item
+
+    @staticmethod
+    def _hydrateLogicalSetItemAcquisition(inputSet, item):
+        """ Give the item the acquisition of its set, where it has none.
+
+        A set of micrographs carries the acquisition once, and its items
+        inherit it; an item read on its own does not, and a downstream
+        protocol would then see no voltage or magnification for it.
+        """
+        getItemAcquisition = getattr(item, 'getAcquisition', None)
+        setItemAcquisition = getattr(item, 'setAcquisition', None)
+        getSetAcquisition = getattr(inputSet, 'getAcquisition', None)
+
+        if not callable(getItemAcquisition) or not callable(setItemAcquisition) \
+                or not callable(getSetAcquisition):
+            return item
+
+        setAcquisition = getSetAcquisition()
+
+        if setAcquisition is None:
+            return item
+
+        itemAcquisition = getItemAcquisition()
+
+        if itemAcquisition is None:
+            setItemAcquisition(setAcquisition)
+
+            return item
+
+        for getterName, setterName in (
+                ('getMagnification', 'setMagnification'),
+                ('getVoltage', 'setVoltage'),
+                ('getSphericalAberration', 'setSphericalAberration'),
+                ('getAmplitudeContrast', 'setAmplitudeContrast')):
+            itemGetter = getattr(itemAcquisition, getterName, None)
+            setGetter = getattr(setAcquisition, getterName, None)
+            itemSetter = getattr(itemAcquisition, setterName, None)
+
+            if callable(itemGetter) and callable(setGetter) \
+                    and callable(itemSetter) and itemGetter() is None:
+                value = setGetter()
+
+                if value is not None:
+                    itemSetter(value)
+
+        return item
+
+    @staticmethod
+    def _selectLogicalSetItemsByIds(inputSet, itemIds, batchSize=500,
+                                    prepareItem=None):
+        """ Read exact logical ids through the Set's own operations.
+
+        Prefer batched membership filters, and fall back to bounded id
+        ranges, and to a lookup per id. Native iteration of a Set may reuse
+        one object for every row, so each item goes through prepareItem (a
+        clone by default) while it is the current row; the returned list
+        never holds iteration objects.
+
+        Return None when the available filtered and direct lookup operations
+        cannot retrieve the items; callers may use their iterable fallback.
+        """
+        itemIds = sorted(set(itemIds))
+
+        if not itemIds:
+            return []
+
+        prepare = prepareItem or HermesStreamingBase._cloneLogicalSetItem
+        batchSize = max(1, int(batchSize))
+        iterItems = getattr(inputSet, 'iterItems', None)
+
+        if callable(iterItems):
+            # The fast path for Sets supporting membership filters. Collect
+            # every chunk before returning so an unsupported filter in a
+            # later chunk cannot leak a partial result.
+            try:
+                items = []
+
+                for offset in range(0, len(itemIds), batchSize):
+                    batch = itemIds[offset:offset + batchSize]
+                    where = 'id IN (%s)' % ','.join(
+                        str(itemId) for itemId in batch)
+                    items.extend(prepare(item)
+                                 for item in iterItems(
+                                     orderBy='id', direction='ASC',
+                                     where=where))
+
+                return items
+            except NotImplementedError:
+                pass
+
+            # Keep the requested ranges small to avoid broad reads for
+            # sparse ids, while reducing individual lookups for dense input
+            # batches.
+            maxSpan = min(batchSize, 500)
+            ranges = []
+            lower = upper = itemIds[0]
+            wanted = {lower}
+
+            for itemId in itemIds[1:]:
+                if itemId - lower > maxSpan:
+                    ranges.append((lower, upper, wanted))
+                    lower = itemId
+                    wanted = {itemId}
+                else:
+                    wanted.add(itemId)
+                upper = itemId
+            ranges.append((lower, upper, wanted))
+
+            try:
+                items = []
+
+                for lower, upper, wanted in ranges:
+                    where = 'id >= %d AND id <= %d' % (lower, upper)
+
+                    for item in iterItems(orderBy='id', direction='ASC',
+                                          where=where):
+                        if item.getObjId() in wanted:
+                            items.append(prepare(item))
+
+                return items
+            except NotImplementedError:
+                pass
+
+        # Compatibility for custom Sets without either filtering syntax.
+        getItem = getattr(inputSet, 'getItem', None)
+
+        if callable(getItem):
+            items = []
+
+            for itemId in itemIds:
+                try:
+                    item = getItem('id', itemId)
+                except (UnboundLocalError, KeyError):
+                    item = None
+
+                if item is not None:
+                    items.append(prepare(item))
+
+            return items
+
+        return None
+
+    def _loadLogicalSetItemsByIds(self, inputSet, itemIds, batchSize=500):
+        """ The items of one input set, given their ids, kept. """
+        itemIds = sorted(set(itemIds))
+
+        if not itemIds:
+            return []
+
+        def cloneItem(item):
+            item = self._hydrateLogicalSetItemAcquisition(inputSet, item)
+
+            return HermesStreamingBase._cloneLogicalSetItem(item)
+
+        items = HermesStreamingBase._selectLogicalSetItemsByIds(
+            inputSet, itemIds, batchSize=batchSize, prepareItem=cloneItem)
+
+        if items is None:
+            # Retain compatibility with nonstandard, iterable-only Sets.
+            wantedIds = set(itemIds)
+            items = [cloneItem(item) for item in inputSet
+                     if item.getObjId() in wantedIds]
+
+        return items
+
+    # ------------------------------ OUTPUT ----------------------------------
+    @staticmethod
+    def _getOutputIds(outputSet):
+        if outputSet is None:
+            return set()
+
+        getSize = getattr(outputSet, 'getSize', None)
+
+        if callable(getSize) and getSize() == 0:
+            return set()
+
+        getIdSet = getattr(outputSet, 'getIdSet', None)
+
+        if callable(getIdSet):
+            return set(getIdSet())
+
+        return {item.getObjId() for item in outputSet}
+
+    def _loadOrCreateOutputSet(self, outputName, SetClass, suffix='',
+                               factoryArgs=()):
+        """ The output set as a live attribute of the protocol.
+
+        Reused when it already is one, which is what keeps a Continue from
+        writing a second, differently-named output over the first; created
+        from the input's own class when it is not yet.
+        """
+        outputSet = getattr(self, outputName, None)
+
+        if outputSet is not None:
+            loadAllProperties = getattr(outputSet, 'loadAllProperties', None)
+
+            if callable(loadAllProperties):
+                loadAllProperties()
+
+            enableAppend = getattr(outputSet, 'enableAppend', None)
+
+            if callable(enableAppend):
+                enableAppend()
+
+            return outputSet, False
+
+        factory = getattr(self, '_create%s' % SetClass.__name__)
+        factoryArgs = tuple(factoryArgs or ())
+
+        if suffix:
+            factoryArgs += (suffix,)
+        outputSet = factory(*factoryArgs)
+        outputSet.setStreamState(outputSet.STREAM_OPEN)
+
+        return outputSet, True
+
+    def _getPersistedOutputIds(self, outputName):
+        """ The ids already in one output, refreshed before reading them. """
+        outputSet = getattr(self, outputName, None)
+
+        if outputSet is None:
+            return set()
+
+        loadAllProperties = getattr(outputSet, 'loadAllProperties', None)
+
+        if callable(loadAllProperties):
+            loadAllProperties()
+
+        return self._getOutputIds(outputSet)

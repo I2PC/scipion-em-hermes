@@ -78,6 +78,21 @@
   was defined before the set was stored in the mapper, where it has no id yet, so
   the first publish of a run died with "Before adding a relation, the object
   should be stored in mapper". The relation is defined after the set is stored.
+* Trigger data protocol (HermesProtTriggerData): holds a streaming workflow back
+  until the input has grown to a minimum size, and releases the output from
+  there. It is derived from the xmipp protocol of the same name; it touches no
+  pixel and has no program, so the whole of it runs in the steps. The protocol
+  is streaming, but its output is a streaming set or a closed one depending on
+  the options: "Send all items to output?" No gives one closed subset and the
+  protocol finishes; Yes without "Split items to multiple sets?" gives one set
+  that keeps growing while the input does and closes when it (or a stop signal)
+  does; Yes with the split gives a run of closed batches, one per minimum size.
+  Two runs of the protocol can also coordinate through a stop signal, one
+  writing a marker file into the extra directory of the other.
+* The streaming machinery the streaming protocols share - the id watermark over
+  a growing input set, the reconciliation of a closed stream against the size it
+  declares, and the create-or-reuse of an output set from the input's own class
+  - is in hermes/lib/streaming_base.py.
 * The auxiliary modules of the plugin - the numerical cores, the image and frame
   IO, the shared constants, and the protocol helpers - moved from the root of the
   package into hermes/lib, leaving the root with the package itself and the
