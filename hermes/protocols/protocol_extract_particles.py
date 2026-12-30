@@ -48,7 +48,6 @@ import hashlib
 import json
 import os
 from os.path import exists, getsize
-import time
 
 import numpy as np
 
@@ -70,20 +69,18 @@ from ..lib.constants import (ATTR_LOCAL_AVERAGE, DEFAULT_DUST_THRESHOLD,
                          EXTRACT_DIR, EXTRACT_FILE_PATTERN, OUTPUT_DTYPES,
                          STACK_DIR, STACK_FILE_PATTERN)
 from ..lib.extractcore import evenBox
+from ..lib.streaming_base import HermesStreamingBase
 
 EXTRACT_SCRIPT = 'hermes_extract_particles.py'
 OUTPUT_PARTICLES = 'outputParticles'
-#: how often to look for results once the input is closed: nothing new can
-#: arrive, so the streaming interval only measures how long a finished block
-#: waits before the next one is noticed.
-CLOSED_SET_WAIT = 1.0
 #: what xmipp3 multiplies the box of the coordinates by when the user does not
 #: give one: a coordinate from a template match is the size of the template, not
 #: the size of the particle around it.
 FACTOR_BOXSIZE = 1.5
 
 
-class HermesProtExtractParticles(ProtStreamingBase, EMProtocol):
+class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
+                                 EMProtocol):
     """ Extract the particles of a set of coordinates from their micrographs,
     in blocks and in parallel, with dust removal, Fourier downsampling,
     contrast inversion and ramp normalization.
@@ -292,6 +289,12 @@ class HermesProtExtractParticles(ProtStreamingBase, EMProtocol):
         self._initialize()
 
         while True:
+            # A failed step makes the executor stop and then join every
+            # thread, this generator included: keep polling and the run
+            # hangs for good with nothing left to do.
+            if self._streamingMustStop():
+                break
+
             newIds = self._discoverNewMicIds()
 
             if newIds:
@@ -319,7 +322,7 @@ class HermesProtExtractParticles(ProtStreamingBase, EMProtocol):
                 # Nothing is waited for from outside any more: what is left
                 # are the steps of this run, and the streaming interval
                 # measures how often to look for input that cannot arrive.
-                time.sleep(CLOSED_SET_WAIT)
+                self._streamingSleepOnClosed()
             else:
                 self._streamingSleepOnWait()
 
@@ -404,7 +407,8 @@ class HermesProtExtractParticles(ProtStreamingBase, EMProtocol):
         extracted.
         """
         with self._lock:
-            outputSet = self._getOutputSet(OUTPUT_PARTICLES)
+            outputSet = self._getOutputStream(OUTPUT_PARTICLES,
+                                              self.inputCoordinates)
             outputSet.setStreamState(Set.STREAM_CLOSED)
             outputSet.write()
             self._store(outputSet)
@@ -453,22 +457,12 @@ class HermesProtExtractParticles(ProtStreamingBase, EMProtocol):
             self._restoreState()
 
     def _openInputSet(self):
-        """ The input coordinates, reread from where they are.
-
-        This is the set of the pointer itself and not a new one built from its
-        file name: the properties of a set live in the database of the project
-        that owns it, and a set detached to its own file cannot resolve the
-        id that its pointer to the micrographs holds.
-
-        It is deliberately not closed by the caller. The steps read the
-        coordinates of their block through the same object, and closing it
-        while one of them is iterating would break it; the connections are
-        reopened on demand anyway.
+        """ The input coordinates, reread from where they are: the set of
+        the pointer itself, not closed by the callers, read under the
+        protocol's lock - the contract of
+        HermesStreamingBase._loadLogicalSet.
         """
-        coords = self.inputCoordinates.get()
-        coords.loadAllProperties()
-
-        return coords
+        return self._loadLogicalSet(self.inputCoordinates)
 
     def _discoverNewMicIds(self):
         """ Micrograph ids of the input that no step has been created for
@@ -480,6 +474,10 @@ class HermesProtExtractParticles(ProtStreamingBase, EMProtocol):
         micrographs have any, so the cost of a poll does not grow with the
         size of the picking. Once the set is closed it cannot grow any more,
         and the scan is skipped from then on.
+
+        The watermark discovery of the base does not apply here: it counts
+        rows of the input, and the unit of this protocol is the micrograph,
+        which a row of coordinates only references.
         """
         with self._lock:
             coords = self._openInputSet()
@@ -613,23 +611,15 @@ class HermesProtExtractParticles(ProtStreamingBase, EMProtocol):
             # again, on every check.
             batchByMic.append((micId, batch))
 
-        streamMode = Set.STREAM_CLOSED if self.finished else Set.STREAM_OPEN
+        self._appendOutputStream(
+            OUTPUT_PARTICLES,
+            [particle for _, batch in batchByMic for particle in batch],
+            self.inputCoordinates)
 
         with self._lock:
-            # Under the lock: the generator thread may be creating steps at
-            # the same time, and both touch the output set.
-            outputSet = self._getOutputSet(OUTPUT_PARTICLES)
-
             for micId, batch in batchByMic:
-                for particle in batch:
-                    outputSet.append(particle)
-
                 self.totalParticles += len(batch)
                 self.publishedMicIds.add(micId)
-
-            outputSet.setStreamState(streamMode)
-            outputSet.write()
-            self._store(outputSet)
 
         self.info('Published %d particle(s) of %d micrograph(s).'
                   % (self.totalParticles, len(self.publishedMicIds)))
@@ -916,7 +906,7 @@ class HermesProtExtractParticles(ProtStreamingBase, EMProtocol):
                             path) if project is not None else path
 
     # ---------------------------- OUTPUT SET ---------------------------------
-    def _createOutputSet(self):
+    def _createOutputSet(self, outputName=None):
         """ A fresh set of particles, described by the micrographs.
 
         The box is not among the properties: in pwem only a set of coordinates
@@ -925,6 +915,9 @@ class HermesProtExtractParticles(ProtStreamingBase, EMProtocol):
         extract a box other than the one the picking was done with, so the
         edge of the particles is to be read from the stacks - which is also
         where xmipp3's extraction leaves it.
+
+        The name is the one of the base's _getOutputStream convention; this
+        protocol has a single output, so it goes unused.
         """
         particles = SetOfParticles(filename=self._getPath('particles.sqlite'))
         particles.copyInfo(self._inputMicrographs())
@@ -937,31 +930,6 @@ class HermesProtExtractParticles(ProtStreamingBase, EMProtocol):
         particles.write()
 
         return particles
-
-    def _getOutputSet(self, outputName):
-        """ The live output set, created the first time it is needed.
-
-        The set stays the protocol's attribute from then on: reopening it
-        from a file of the run only works while the outputs are such files,
-        and the project may keep them in its database instead. There, a set
-        built again and handed to _updateOutputSet is a foreign object, and
-        copying it over the existing output does not end well.
-        """
-        outputSet = getattr(self, outputName, None)
-
-        if outputSet is not None:
-            outputSet.enableAppend()
-
-            return outputSet
-
-        outputSet = self._createOutputSet()
-        self._defineOutputs(**{outputName: outputSet})
-        self._store(outputSet)
-        # Last: the relation is written to the mapper, and the set only has
-        # an id in the mapper once it has been stored there.
-        self._defineTransformRelation(self.inputCoordinates, outputSet)
-
-        return outputSet
 
     # ------------------------------ INFO functions ---------------------------
     def _validate(self):

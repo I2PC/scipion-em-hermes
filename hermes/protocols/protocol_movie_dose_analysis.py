@@ -37,7 +37,7 @@ from os.path import exists, getsize
 import numpy as np
 
 from pyworkflow import BETA
-from pyworkflow.object import Boolean, Float, Integer, Set, String
+from pyworkflow.object import Set
 import pyworkflow.protocol.constants as cons
 import pyworkflow.protocol.params as params
 from pyworkflow.protocol import ProtStreamingBase
@@ -47,6 +47,7 @@ from pwem.objects import SetOfMovies
 from pwem.protocols import EMProtocol
 
 from .. import Plugin
+from ..lib.attributes import setAttribute
 from ..lib.constants import (ATTR_DIFF_DOSE, ATTR_GLOBAL_DOSE, ATTR_MAX_DOSE,
                          ATTR_MEAN_DOSE, ATTR_MIN_DOSE, ATTR_STD_DOSE,
                          ATTR_USING_EXPERIMENTAL, DEFAULT_BATCH_SIZE,
@@ -59,6 +60,7 @@ from ..lib.constants import (ATTR_DIFF_DOSE, ATTR_GLOBAL_DOSE, ATTR_MAX_DOSE,
 from ..lib.dosestats import (acceptanceInterval, faultyPercentage,
                          percentageDifference)
 from ..lib.plots import plotDoseAnalysis, plotDoseAnalysisDiff
+from ..lib.streaming_base import HermesStreamingBase
 
 DOSE_SCRIPT = 'hermes_dose_analysis.py'
 OUTPUT_MOVIES = 'outputMovies'
@@ -68,24 +70,8 @@ OUTPUT_MOVIES_DISCARDED = 'outputMoviesDiscarded'
 DOSE_AGREEMENT_THRESHOLD = 2
 
 
-def setAttribute(obj, label, value):
-    """ Attach a measurement to a Scipion object, keeping its python type. """
-    if value is None:
-        return
-
-    if isinstance(value, bool):
-        attr = Boolean(value)
-    elif isinstance(value, int):
-        attr = Integer(value)
-    elif isinstance(value, float):
-        attr = Float(value)
-    else:
-        attr = String(str(value))
-
-    setattr(obj, label, attr)
-
-
-class HermesProtMovieDoseAnalysis(ProtStreamingBase, EMProtocol):
+class HermesProtMovieDoseAnalysis(HermesStreamingBase, ProtStreamingBase,
+                                  EMProtocol):
     """ Analyze the electron dose of a set of movies in batches and separate
     the ones whose dose is inconsistent with the rest of the dataset.
 
@@ -124,6 +110,12 @@ class HermesProtMovieDoseAnalysis(ProtStreamingBase, EMProtocol):
         # there by _initialize().
         self.insertedIds = set()
         self._discoveryDone = False
+        #: highest input id the watermark discovery has already seen; a
+        #: Continue leaves it at zero on purpose, so the first poll rereads
+        #: the whole id list - one cheap query - and finds the movies a
+        #: previous run discovered but never measured, which live below any
+        #: watermark a partial run could have left.
+        self._lastInputId = 0
         self.measuredIds = set()
         self.failedIds = set()
         self.acceptedIds = set()
@@ -242,6 +234,12 @@ class HermesProtMovieDoseAnalysis(ProtStreamingBase, EMProtocol):
         self._initialize()
 
         while True:
+            # A failed step makes the executor stop and then join every
+            # thread, this generator included: keep polling and the run
+            # hangs for good with nothing left to do.
+            if self._streamingMustStop():
+                break
+
             newIds = self._discoverNewIds()
 
             if newIds:
@@ -344,12 +342,17 @@ class HermesProtMovieDoseAnalysis(ProtStreamingBase, EMProtocol):
         """ Called by the executor on a timer, in a single thread: this is the
         only place where the outputs are written, so the batches finishing out
         of order cannot race on them.
+
+        Under the protocol's lock, because the streaming loop discovers new
+        movies on the input through the same sqlite connection, and one
+        connection cannot serve two threads at the same time.
         """
         # First let the base persist the steps the generator has just added.
         super()._stepsCheck()
 
-        self._collectResults()
-        self._updateFinishedState()
+        with self._lock:
+            self._collectResults()
+            self._updateFinishedState()
 
     def _initialize(self):
         """ Gather what the analysis needs from the input set, and take back
@@ -377,43 +380,50 @@ class HermesProtMovieDoseAnalysis(ProtStreamingBase, EMProtocol):
             self._restoreState()
 
     def _openInputSet(self):
-        """ An independent handle on the input movies.
+        """ The input movies, reread from where they are.
 
-        The set attached to the protocol must not be closed behind the mapper's
-        back, so streaming reads go through their own connection.
+        The set of the pointer itself, through the machinery of the common
+        streaming base: a set rebuilt from its file name alone cannot resolve
+        the ids its pointers hold. It is not closed by the callers, and the
+        reads go under the protocol's lock.
         """
-        movies = SetOfMovies(filename=self.inputMovies.get().getFileName())
-        movies.loadAllProperties()
-
-        return movies
+        return self._loadLogicalSet(self.inputMovies)
 
     def _discoverNewIds(self):
         """ Movie ids of the input set that no step has been created for yet.
 
-        The scan takes one object per movie, and it runs on every cycle of
-        the streaming loop: once the set is closed it cannot grow any more,
-        and the scan is skipped from then on.
+        A watermark query, not a scan: the cost of a poll is the new movies,
+        not the dataset. Once the producer has closed, the ids still seen are
+        reconciled against the size the set declares, so rows that became
+        visible late are still found - and a set that declares more than it
+        will ever show fails the run after a while instead of waiting for
+        them forever.
         """
         with self._lock:
+            if self._discoveryDone:
+                # The set was found closed and consistent, and a closed set
+                # does not open again; the stream state was left saying so.
+                return []
+
             movies = self._openInputSet()
+            producerClosed = movies.isStreamClosed()
 
-            try:
-                self.streamClosed = movies.isStreamClosed()
+            newIds, self._lastInputId = self._discoverIdsAfter(
+                movies, self._lastInputId)
+            newIds, terminalConsistent = self._reconcileClosedStreamIds(
+                movies, newIds, self.insertedIds, producerClosed)
+            newIds = [i for i in newIds if i not in self.insertedIds]
+            self.inputSize = movies.getSize()
+            self.insertedIds.update(newIds)
 
-                if self.streamClosed and self._discoveryDone:
-                    return []
+            if producerClosed and terminalConsistent:
+                self._discoveryDone = True
 
-                ids = [movie.getObjId() for movie in movies]
-                self.inputSize = len(ids)
-                newIds = [i for i in ids if i not in self.insertedIds]
-                self.insertedIds.update(newIds)
+            # Not closed until the closed set has shown everything it
+            # declared: what is still missing may still be on its way.
+            self.streamClosed = producerClosed and terminalConsistent
 
-                if self.streamClosed:
-                    self._discoveryDone = True
-
-                return newIds
-            finally:
-                movies.close()
+            return newIds
 
     def _insertBatchSteps(self, newIds):
         """ One step per batch of movies, all independent of each other. """
@@ -572,62 +582,52 @@ class HermesProtMovieDoseAnalysis(ProtStreamingBase, EMProtocol):
         if not toPublish:
             return
 
+        # Read under the lock (one connection, several threads), and with
+        # the acquisition of the set on the items that lack it: a movie
+        # published without it would carry no dose per frame downstream.
+        with self._lock:
+            movies = self._loadLogicalSetItemsByIds(self._openInputSet(),
+                                                    toPublish)
+
+        published = {movie.getObjId() for movie in movies}
+
+        for movieId in toPublish:
+            if movieId not in published:
+                self.error('Movie %d is no longer in the input set; it is '
+                           'left out of the outputs.' % movieId)
+
         accepted, discarded = [], []
-        movies = self._openInputSet()
 
-        try:
-            # One query for the whole batch, not one per movie.
-            published = set()
+        for movie in movies:
+            movieId = movie.getObjId()
+            movie.setFramesRange(self.framesRange)
+            stats = self.stats[movieId]
+            difference = percentageDifference(stats['mean'], self.mu)
 
-            for movie in movies.iterItems(
-                    where='id IN (%s)' % ','.join(str(i) for i in toPublish)):
-                movieId = movie.getObjId()
+            setAttribute(movie, ATTR_MEAN_DOSE, stats['mean'])
+            setAttribute(movie, ATTR_STD_DOSE, stats['std'])
+            setAttribute(movie, ATTR_MIN_DOSE, stats['min'])
+            setAttribute(movie, ATTR_MAX_DOSE, stats['max'])
+            setAttribute(movie, ATTR_DIFF_DOSE, difference)
+            setAttribute(movie, ATTR_GLOBAL_DOSE, self.mu)
+            setAttribute(movie, ATTR_USING_EXPERIMENTAL,
+                         self.usingExperimental)
 
-                if movieId not in toPublish:
-                    continue
+            self.differences.append(difference)
+            self.differenceIds.append(movieId)
 
-                published.add(movieId)
-                movie = movie.clone()
-                movie.setFramesRange(self.framesRange)
-                stats = self.stats[movieId]
-                difference = percentageDifference(stats['mean'], self.mu)
+            if lower <= stats['mean'] <= upper:
+                accepted.append(movie)
+            else:
+                discarded.append(movie)
 
-                setAttribute(movie, ATTR_MEAN_DOSE, stats['mean'])
-                setAttribute(movie, ATTR_STD_DOSE, stats['std'])
-                setAttribute(movie, ATTR_MIN_DOSE, stats['min'])
-                setAttribute(movie, ATTR_MAX_DOSE, stats['max'])
-                setAttribute(movie, ATTR_DIFF_DOSE, difference)
-                setAttribute(movie, ATTR_GLOBAL_DOSE, self.mu)
-                setAttribute(movie, ATTR_USING_EXPERIMENTAL,
-                             self.usingExperimental)
-
-                self.differences.append(difference)
-                self.differenceIds.append(movieId)
-
-                if lower <= stats['mean'] <= upper:
-                    accepted.append(movie)
-                else:
-                    discarded.append(movie)
-
-            for movieId in toPublish:
-                if movieId not in published:
-                    self.error('Movie %d is no longer in the input set; it is '
-                               'left out of the outputs.' % movieId)
-        finally:
-            movies.close()
-
-        streamMode = Set.STREAM_CLOSED if self.finished else Set.STREAM_OPEN
+        self._appendOutputStream(OUTPUT_MOVIES, accepted, self.inputMovies)
+        self._appendOutputStream(OUTPUT_MOVIES_DISCARDED, discarded,
+                                 self.inputMovies)
 
         with self._lock:
-            # Under the lock: the generator thread may be creating steps at the
-            # same time, and both touch the output sets.
-            if accepted:
-                self._appendMovies(OUTPUT_MOVIES, accepted, streamMode)
-                self.acceptedIds.update(m.getObjId() for m in accepted)
-            if discarded:
-                self._appendMovies(OUTPUT_MOVIES_DISCARDED, discarded,
-                                   streamMode)
-                self.discardedIds.update(m.getObjId() for m in discarded)
+            self.acceptedIds.update(m.getObjId() for m in accepted)
+            self.discardedIds.update(m.getObjId() for m in discarded)
 
         self.info('Published %d accepted and %d discarded movie(s); acceptance '
                   'interval (%.4f, %.4f) e/A2 around %.4f.'
@@ -648,47 +648,22 @@ class HermesProtMovieDoseAnalysis(ProtStreamingBase, EMProtocol):
 
         return movies
 
-    def _getOutputSet(self, outputName):
-        """ The live output set, created the first time it is needed.
+    # The live output sets, their definition and their appends come from
+    # HermesStreamingBase (_getOutputStream / _appendOutputStream); the
+    # movies are not modified, they are judged, so both outputs are related
+    # to the input: a CTF computed on one extends to the other.
+    # _updateOutputSet is only used for the empty outputs left behind when
+    # nothing could be measured.
 
-        The set stays the protocol's attribute from then on: reopening it
-        from a file of the run only works while the outputs are such files,
-        and the project may keep them in its database instead. There, a set
-        built again and handed to _updateOutputSet is a foreign object, and
-        copying it over the existing output does not end well.
+    def _hasActiveStreamingWork(self):
+        """ A batch still measuring or a measurement still waiting to be
+        published is progress, so the terminal stall detector of the base
+        stays out of the way while either exists.
         """
-        outputSet = getattr(self, outputName, None)
+        measuring = self.insertedIds - self.measuredIds - self.failedIds
+        waiting = self.measuredIds - self.acceptedIds - self.discardedIds
 
-        if outputSet is not None:
-            outputSet.enableAppend()
-
-            return outputSet
-
-        outputSet = self._createOutputSet(outputName)
-        self._defineOutputs(**{outputName: outputSet})
-        self._store(outputSet)
-        # The movies are not modified, they are judged: relating them to the
-        # input lets a CTF computed on one be extended to the other. The
-        # relation comes last because it is written to the mapper, and a set
-        # only has an id in the mapper once it has been stored.
-        self._defineTransformRelation(self.inputMovies, outputSet)
-
-        return outputSet
-
-    def _appendMovies(self, outputName, movies, streamMode):
-        """ Append to the live set and persist it, as the streaming
-        protocols of Scipion 4 do; _updateOutputSet is only for the first
-        definition (in _getOutputSet) and for the empty outputs left behind
-        when nothing could be measured.
-        """
-        outputSet = self._getOutputSet(outputName)
-
-        for movie in movies:
-            outputSet.append(movie)
-
-        outputSet.setStreamState(streamMode)
-        outputSet.write()
-        self._store(outputSet)
+        return bool(measuring or waiting)
 
     # ------------------------------ PLOTS ------------------------------------
     def _updateDosePlots(self, force=False):
@@ -735,11 +710,18 @@ class HermesProtMovieDoseAnalysis(ProtStreamingBase, EMProtocol):
             return None
 
     def _writeManifest(self, movieIds):
-        """ Describe the batch for the program. Metadata only. """
-        entries = []
-        movies = self._openInputSet()
+        """ Describe the batch for the program. Metadata only.
 
-        try:
+        The input is read under the protocol's lock, and only the reading:
+        the streaming loop and the publishing read the same set from other
+        threads, and one sqlite connection cannot serve two of them at the
+        same time. The file is written outside it.
+        """
+        entries = []
+
+        with self._lock:
+            movies = self._openInputSet()
+
             for movieId in movieIds:
                 movie = movies.getItem('id', movieId)
 
@@ -753,8 +735,6 @@ class HermesProtMovieDoseAnalysis(ProtStreamingBase, EMProtocol):
                                 'samplingRate': movie.getSamplingRate()
                                 or self.samplingRate,
                                 'nFrames': movie.getNumberOfFrames() or 0})
-        finally:
-            movies.close()
 
         if not entries:
             self.warning('No movie of this batch is left in the input set.')

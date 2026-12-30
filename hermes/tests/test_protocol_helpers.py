@@ -69,6 +69,9 @@ class ManifestWriter:
     def __init__(self, tmpDir):
         self.tmpDir = tmpDir
         self.samplingRate = 1.3
+        # the manifest reads the input under the protocol's lock, as the
+        # streaming loop reads the same set from another thread
+        self._lock = threading.RLock()
 
     def _openInputSet(self):
         return Movies()

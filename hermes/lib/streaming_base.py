@@ -25,10 +25,16 @@
    attribute of the protocol, which is what lets a Continue find the outputs
    it already wrote.
 
- The trigger data protocol is the user of this; the dose and gain protocols
- predate it and carry their own, older streaming code.
+ All the streaming protocols of the plugin are built on this: trigger data
+ for the input side, and dose, gain and extraction for the input and the
+ output sides together. What stays in each protocol is what only it can
+ know: what a poll does with the new items, and when the run is over.
 """
+import time
+from os.path import exists, getsize
+
 import pyworkflow.protocol.constants as cons
+from pyworkflow.object import Set
 
 
 class HermesStreamingBase:
@@ -37,6 +43,19 @@ class HermesStreamingBase:
     # How many polls a closed producer may keep showing exactly the same
     # incomplete view before the protocol gives up on it.
     TERMINAL_STALL_POLLS = 10
+
+    #: Seconds the streaming loop waits between checks once the input set is
+    #: closed. The streaming interval answers how often to look for new
+    #: input, which is a question with a fixed answer from the moment the
+    #: input closes; what the loop waits for after that are the steps of its
+    #: own run, and paying the interval again for each one that finishes
+    #: shows up as ten seconds of doing nothing between two results. Short
+    #: enough not to be noticed, long enough not to be a spin.
+    CLOSED_SET_WAIT = 1.0
+
+    def _streamingSleepOnClosed(self):
+        """ The short tick a closed input is polled on (CLOSED_SET_WAIT). """
+        time.sleep(self.CLOSED_SET_WAIT)
 
     # ------------------------------ INPUT -----------------------------------
     def _streamingMustStop(self):
@@ -55,7 +74,20 @@ class HermesStreamingBase:
 
     @staticmethod
     def _loadLogicalSet(pointer):
-        """ Load and return the logical Set referenced by a pointer. """
+        """ Load and return the logical Set referenced by a pointer.
+
+        This is the set of the pointer itself and not a new one built from
+        its file name: the properties of a set live in the database of the
+        project that owns it, and a set detached to its own file cannot
+        resolve the ids its pointers hold.
+
+        It is deliberately not closed by the caller. The steps of the run
+        read the same object from their own threads, and closing it while
+        one of them is iterating would break it; the connections are
+        reopened on demand anyway. Reads from several threads go through
+        the protocol's lock, since one sqlite connection cannot serve two
+        of them at once.
+        """
         inputSet = pointer.get()
         inputSet.loadAllProperties()
 
@@ -393,16 +425,90 @@ class HermesStreamingBase:
 
         return outputSet, True
 
-    def _getPersistedOutputIds(self, outputName):
-        """ The ids already in one output, refreshed before reading them. """
+    def _getOutputStream(self, outputName, inputPointer=None):
+        """ The live output set, created and defined the first time it is
+        needed.
+
+        The set stays an attribute of the protocol from then on: reopening it
+        from a file of the run only works while the outputs are such files,
+        and the project may keep them in its database instead. There, a set
+        built again and handed over is a foreign object, and copying it over
+        the existing output does not end well.
+
+        The protocol builds a fresh set in _createOutputSet(outputName); the
+        relation to the input, given as its pointer parameter, comes last
+        because it is written to the mapper, and a set only has an id in the
+        mapper once it has been stored there.
+        """
         outputSet = getattr(self, outputName, None)
 
+        if outputSet is not None:
+            outputSet.enableAppend()
+
+            return outputSet
+
+        outputSet = self._createOutputSet(outputName)
+        self._defineOutputs(**{outputName: outputSet})
+        self._store(outputSet)
+
+        if inputPointer is not None:
+            self._defineTransformRelation(inputPointer, outputSet)
+
+        return outputSet
+
+    def _appendOutputStream(self, outputName, items, inputPointer=None):
+        """ Append to the live output set and persist it, as the streaming
+        protocols of Scipion 4 do; _updateOutputSet is only for outputs that
+        are defined once and closed, never for these.
+
+        Under the protocol's lock: the generator thread creates steps at the
+        same time the executor collects results, and both touch the outputs.
+        The lock is reentrant, so a caller already holding it does not
+        deadlock.
+        """
+        if not items:
+            return
+
+        with self._lock:
+            outputSet = self._getOutputStream(outputName, inputPointer)
+
+            for item in items:
+                outputSet.append(item)
+
+            outputSet.setStreamState(Set.STREAM_CLOSED if self.finished
+                                     else Set.STREAM_OPEN)
+            outputSet.write()
+            self._store(outputSet)
+
+    def _getPersistedOutputIds(self, outputName, SetClass=None, fileName=None):
+        """ The ids already in one output, refreshed before reading them.
+
+        The live attribute of the protocol first; when the output never
+        became one - a run that died between creating the set and defining
+        it as an output - and SetClass and fileName are given, the set is
+        read from the file of the run instead, and closed again: only what
+        this function opened, the live attribute stays connected for the
+        appends that follow.
+        """
+        outputSet = getattr(self, outputName, None)
+        fromFile = False
+
         if outputSet is None:
-            return set()
+            if SetClass is None or not (fileName
+                                        and exists(fileName)
+                                        and getsize(fileName) > 0):
+                return set()
 
-        loadAllProperties = getattr(outputSet, 'loadAllProperties', None)
+            outputSet = SetClass(filename=fileName)
+            fromFile = True
 
-        if callable(loadAllProperties):
-            loadAllProperties()
+        try:
+            loadAllProperties = getattr(outputSet, 'loadAllProperties', None)
 
-        return self._getOutputIds(outputSet)
+            if callable(loadAllProperties):
+                loadAllProperties()
+
+            return self._getOutputIds(outputSet)
+        finally:
+            if fromFile:
+                outputSet.close()

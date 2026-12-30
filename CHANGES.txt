@@ -97,3 +97,23 @@
   IO, the shared constants, and the protocol helpers - moved from the root of the
   package into hermes/lib, leaving the root with the package itself and the
   environment setup.
+* The three older streaming protocols (dose analysis, movie gain, extract
+  particles) now run on hermes/lib/streaming_base.py, which they had been
+  written before. Their input is polled with the id watermark instead of
+  walking the whole set on every cycle, a closed input is reconciled against
+  the size it declares (rows that become visible late are still found, and a
+  set that declares more than it will ever show fails the run instead of
+  waiting for them forever), the live output sets are created, defined,
+  related and appended through the base's _getOutputStream /
+  _appendOutputStream, and the closed-set tick and the setAttribute that the
+  three files carried verbatim are now one copy in the base.
+* Three consequences of that sharing, which are also fixes: the generator
+  loops break when the run has failed or been aborted (a generator that keeps
+  polling is never joined by the executor, and the run hangs with nothing
+  left to do); the input is read as the set of the pointer itself rather than
+  rebuilt from its file name, which is the only way its pointers resolve; and
+  those reads are serialised under the protocol's lock, because one sqlite
+  connection cannot serve the generator, the collector and the steps at the
+  same time. The trigger data protocol no longer closes that shared input set
+  on every poll: closing it detaches the mapper of the object the project
+  itself uses.

@@ -208,27 +208,25 @@ class HermesProtTriggerData(HermesStreamingBase, ProtStreamingBase, EMProtocol):
         self._closeOutputSet()
 
     def _checkNewInput(self):
+        # The set of the pointer itself, and deliberately not closed after
+        # the poll: it is the object the project shares, closing it detaches
+        # its mapper, and the next poll would only have to open it again.
         self.imsSet = self._loadLogicalSet(self.inputImages)
         processedIds = {image.getObjId() for image in self.images}
 
-        try:
-            newIds, self._lastInputId = self._discoverIdsAfter(
-                self.imsSet, getattr(self, '_lastInputId', 0))
-            producerClosed = self.imsSet.isStreamClosed()
-            newIds, terminalConsistent = self._reconcileClosedStreamIds(
-                self.imsSet, newIds, processedIds, producerClosed)
-            newIds = [itemId for itemId in newIds
-                      if itemId not in processedIds]
-            remaining = None if self.allImages.get() else \
-                max(0, self.outputSize.get() - len(self.images))
+        newIds, self._lastInputId = self._discoverIdsAfter(
+            self.imsSet, getattr(self, '_lastInputId', 0))
+        producerClosed = self.imsSet.isStreamClosed()
+        newIds, terminalConsistent = self._reconcileClosedStreamIds(
+            self.imsSet, newIds, processedIds, producerClosed)
+        newIds = [itemId for itemId in newIds if itemId not in processedIds]
+        remaining = None if self.allImages.get() else \
+            max(0, self.outputSize.get() - len(self.images))
 
-            if remaining is not None:
-                newIds = newIds[:remaining]
-            self.newImages = self._loadLogicalSetItemsByIds(
-                self.imsSet, newIds)
-            self.streamClosed = producerClosed and terminalConsistent
-        finally:
-            self.imsSet.close()
+        if remaining is not None:
+            newIds = newIds[:remaining]
+        self.newImages = self._loadLogicalSetItemsByIds(self.imsSet, newIds)
+        self.streamClosed = producerClosed and terminalConsistent
 
         self.splitedImages += self.newImages
         self.images += self.newImages

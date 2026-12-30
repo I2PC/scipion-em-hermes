@@ -202,7 +202,10 @@ class TestTriggerData(BaseTest):
         self.assertEqual([1, 2], [image.getObjId()
                                   for image in prot.images])
         self.assertIn('id > 0', inputSet.whereCalls)
-        self.assertTrue(inputSet.closed)
+        # The input is the set of the pointer itself, shared with the
+        # project: closing it on every poll would detach its mapper for
+        # everyone else and force a reopen on the next one.
+        self.assertFalse(inputSet.closed)
 
     def testLoadOutputSetSkipsAlreadyPersistedIds(self):
         prot = self._newProtocol()

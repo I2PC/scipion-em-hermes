@@ -47,13 +47,12 @@
 import hashlib
 import json
 import os
-import time
-from os.path import exists, getsize
+from os.path import exists
 
 import numpy as np
 
 from pyworkflow import BETA
-from pyworkflow.object import Boolean, Float, Integer, Set, String
+from pyworkflow.object import Set
 import pyworkflow.protocol.constants as cons
 import pyworkflow.protocol.params as params
 from pyworkflow.protocol import ProtStreamingBase
@@ -65,6 +64,7 @@ from pwem.objects import Image, SetOfImages, SetOfMovies
 from pwem.protocols import EMProtocol
 
 from .. import Plugin
+from ..lib.attributes import setAttribute
 from ..lib.constants import (ATTR_GAIN_BACKEND, ATTR_GAIN_MAX, ATTR_GAIN_MEAN,
                          ATTR_GAIN_MIN, ATTR_GAIN_STD, DEFAULT_EER_FRAMES,
                          DEFAULT_FRAME_STEP, DEFAULT_GAIN_BATCH_SIZE,
@@ -76,6 +76,7 @@ from ..lib.constants import (ATTR_GAIN_BACKEND, ATTR_GAIN_MAX, ATTR_GAIN_MEAN,
                          READERS, READER_VITRIO, RESIDUAL_DIR)
 from ..lib.gaincore import jaxIsInstalled, orientationReport
 from ..lib.plots import plotGainDispersion
+from ..lib.streaming_base import HermesStreamingBase
 
 GAIN_SCRIPT = 'hermes_movie_gain.py'
 
@@ -95,15 +96,6 @@ SETUP_DIR = 'setup'
 _STEP_IS_LIVE = (cons.STATUS_NEW, cons.STATUS_SCHEDULED, cons.STATUS_RUNNING,
                  cons.STATUS_LAUNCHED, cons.STATUS_WAITING)
 
-#: Seconds the generator waits between checks once the input set is closed.
-#: The streaming interval of the protocol answers how often to look for new
-#: input, which is a question with a fixed answer from the moment the input
-#: closes; what the loop waits for after that are the steps of its own run, and
-#: paying the interval again for each one that finishes showed up as ten seconds
-#: of doing nothing between the gain of the run and the residual of the first
-#: movie. Short enough not to be noticed, long enough not to be a spin.
-CLOSED_SET_WAIT = 1.0
-
 
 def _abs(path):
     """ Absolute path, for the program.
@@ -117,24 +109,7 @@ def _abs(path):
     return os.path.abspath(path) if path else path
 
 
-def setAttribute(obj, label, value):
-    """ Attach a measurement to a Scipion object, keeping its python type. """
-    if value is None:
-        return
-
-    if isinstance(value, bool):
-        attr = Boolean(value)
-    elif isinstance(value, int):
-        attr = Integer(value)
-    elif isinstance(value, float):
-        attr = Float(value)
-    else:
-        attr = String(str(value))
-
-    setattr(obj, label, attr)
-
-
-class HermesProtMovieGain(ProtStreamingBase, EMProtocol):
+class HermesProtMovieGain(HermesStreamingBase, ProtStreamingBase, EMProtocol):
     """ Estimate the gain image of a camera from its movies, find the
     orientation of an external gain reference, and measure what a gain
     correction leaves behind.
@@ -175,6 +150,12 @@ class HermesProtMovieGain(ProtStreamingBase, EMProtocol):
         # rebuilt from there by _initialize().
         self.insertedIds = set()
         self._discoveryDone = False
+        #: highest input id the watermark discovery has already seen; a
+        #: Continue leaves it at zero on purpose, so the first poll rereads
+        #: the whole id list - one cheap query - and finds the movies a
+        #: previous run discovered but never accounted for, which live
+        #: below any watermark a partial run could have left.
+        self._lastInputId = 0
         self.streamClosed = False
         self.finished = False
         self.inputSize = 0
@@ -332,18 +313,29 @@ class HermesProtMovieGain(ProtStreamingBase, EMProtocol):
         self._initialize()
 
         while True:
+            # A failed step makes the executor stop and then join every
+            # thread, this generator included: keep polling and the run
+            # hangs for good with nothing left to do.
+            if self._streamingMustStop():
+                break
+
             newIds = self._discoverNewIds()
 
             if newIds:
                 self._insertGainSteps(newIds)
 
-            self._insertPrepareStep()
-            self._insertResidualSteps()
+            # Both read what the collector writes from the executor's
+            # thread (the outcome of the setup, the residuals accounted
+            # so far) and the input set through the shared connection.
+            with self._lock:
+                self._insertPrepareStep()
+                self._insertResidualSteps()
 
             if self.finished:
                 break
 
-            outstanding = self._outstanding()
+            with self._lock:
+                outstanding = self._outstanding()
 
             if outstanding:
                 # The generic heartbeat would say "waiting for new input",
@@ -358,7 +350,7 @@ class HermesProtMovieGain(ProtStreamingBase, EMProtocol):
                 # closed set is therefore polled on a short tick - otherwise
                 # every step that finishes costs the run another full interval
                 # before the next one is even inserted.
-                time.sleep(CLOSED_SET_WAIT)
+                self._streamingSleepOnClosed()
             else:
                 self._streamingSleepOnWait()
 
@@ -476,11 +468,17 @@ class HermesProtMovieGain(ProtStreamingBase, EMProtocol):
     # ------------------------ STREAMING functions ----------------------------
     def _stepsCheck(self):
         """ Called by the executor on a timer, in one thread: the only place
-        where the outputs are written. """
+        where the outputs are written.
+
+        Under the protocol's lock, because the streaming loop reads the same
+        input set and the same accounting from its own thread, and one sqlite
+        connection cannot serve two threads at the same time.
+        """
         super()._stepsCheck()
 
-        self._collectResults()
-        self._updateFinishedState()
+        with self._lock:
+            self._collectResults()
+            self._updateFinishedState()
 
     def _initialize(self):
         """ What the run needs from the input set, plus the state of a previous
@@ -499,38 +497,50 @@ class HermesProtMovieGain(ProtStreamingBase, EMProtocol):
             self._restoreState()
 
     def _openInputSet(self):
-        """ An independent handle on the input movies. """
-        movies = SetOfMovies(filename=self.inputMovies.get().getFileName())
-        movies.loadAllProperties()
+        """ The input movies, reread from where they are.
 
-        return movies
+        The set of the pointer itself, through the machinery of the common
+        streaming base: a set rebuilt from its file name alone cannot resolve
+        the ids its pointers hold. It is not closed by the callers, and the
+        reads go under the protocol's lock.
+        """
+        return self._loadLogicalSet(self.inputMovies)
 
     def _discoverNewIds(self):
-        """ Movie ids of the input set no step exists for yet. """
+        """ Movie ids of the input set no step exists for yet.
+
+        A watermark query, not a scan: the cost of a poll is the new movies,
+        not the dataset. Once the producer has closed, the ids still seen are
+        reconciled against the size the set declares, so rows that became
+        visible late are still found - and a set that declares more than it
+        will ever show fails the run after a while instead of waiting for
+        them forever.
+        """
         if self._discoveryDone:
-            # The set was already found closed, and a closed set does not open
-            # again. Worth saying before the handle is created rather than after:
-            # opening a set costs a query and leaves a file copy of it in the run
-            # directory, which the loop would be paying for on every pass.
+            # The set was already found closed and consistent, and a closed
+            # set does not open again; the stream state was left saying so.
             return []
 
         with self._lock:
             movies = self._openInputSet()
+            producerClosed = movies.isStreamClosed()
 
-            try:
-                self.streamClosed = movies.isStreamClosed()
+            newIds, self._lastInputId = self._discoverIdsAfter(
+                movies, self._lastInputId)
+            newIds, terminalConsistent = self._reconcileClosedStreamIds(
+                movies, newIds, self.insertedIds, producerClosed)
+            newIds = [i for i in newIds if i not in self.insertedIds]
+            self.inputSize = movies.getSize()
+            self.insertedIds.update(newIds)
 
-                ids = [movie.getObjId() for movie in movies]
-                self.inputSize = len(ids)
-                newIds = [i for i in ids if i not in self.insertedIds]
-                self.insertedIds.update(newIds)
+            if producerClosed and terminalConsistent:
+                self._discoveryDone = True
 
-                if self.streamClosed:
-                    self._discoveryDone = True
+            # Not closed until the closed set has shown everything it
+            # declared: what is still missing may still be on its way.
+            self.streamClosed = producerClosed and terminalConsistent
 
-                return newIds
-            finally:
-                movies.close()
+            return newIds
 
     def _insertGainSteps(self, newIds):
         """ One step per batch of movies to estimate, none of them depending on
@@ -789,7 +799,7 @@ class HermesProtMovieGain(ProtStreamingBase, EMProtocol):
             images.append(image)
             published.add(movieId)
 
-        self._appendItems(outputName, images)
+        self._appendOutputStream(outputName, images, self.inputMovies)
 
     def _publishOrientedGain(self):
         """ The oriented reference is one image, published once. """
@@ -803,7 +813,8 @@ class HermesProtMovieGain(ProtStreamingBase, EMProtocol):
         image.setFileName(self._getOrientedGainPath())
         setAttribute(image, ATTR_GAIN_BACKEND, 'orientation search')
 
-        self._appendItems(OUTPUT_ORIENTED_GAINS, [image])
+        self._appendOutputStream(OUTPUT_ORIENTED_GAINS, [image],
+                                 self.inputMovies)
         self.publishedOriented = True
 
     def _publishMovies(self):
@@ -821,29 +832,23 @@ class HermesProtMovieGain(ProtStreamingBase, EMProtocol):
         if not toPublish:
             return
 
-        movies = []
-        published = set()
-        inputMovies = self._openInputSet()
+        # Read under the lock (one connection, several threads), and with
+        # the acquisition of the set on the items that lack it.
+        with self._lock:
+            movies = self._loadLogicalSetItemsByIds(self._openInputSet(),
+                                                    toPublish)
 
-        try:
-            for movie in inputMovies.iterItems(
-                    where='id IN (%s)' % ','.join(str(i) for i in toPublish)):
-                movieId = movie.getObjId()
+        published = {movie.getObjId() for movie in movies}
 
-                if movieId in toPublish:
-                    movies.append(movie.clone())
-                    published.add(movieId)
+        for movieId in toPublish:
+            if movieId not in published:
+                self.error('Movie %d is no longer in the input set; it is '
+                           'left out of the outputs.' % movieId)
+                self.publishedMovies.add(movieId)
 
-            for movieId in toPublish:
-                if movieId not in published:
-                    self.error('Movie %d is no longer in the input set; it is '
-                               'left out of the outputs.' % movieId)
-                    self.publishedMovies.add(movieId)
-        finally:
-            inputMovies.close()
+        self._appendOutputStream(OUTPUT_MOVIES, movies, self.inputMovies)
 
         with self._lock:
-            self._appendItems(OUTPUT_MOVIES, movies)
             self.publishedMovies.update(m.getObjId() for m in movies)
 
     def _outputsOfTheRun(self):
@@ -881,49 +886,16 @@ class HermesProtMovieGain(ProtStreamingBase, EMProtocol):
 
         return outputSet
 
-    def _getOutputSet(self, outputName):
-        """ The live output set, created the first time it is needed.
+    # The live output sets, their definition and their appends come from
+    # HermesStreamingBase (_getOutputStream / _appendOutputStream), every
+    # one of them related to the input movies.
 
-        The set stays the attribute of the protocol from then on: reopening it
-        from a file of the run only works while the outputs are such files, and
-        the project may keep them in its database instead.
+    def _hasActiveStreamingWork(self):
+        """ Anything the run is still waiting for is progress, so the
+        terminal stall detector of the base stays out of the way while the
+        outstanding list has entries.
         """
-        outputSet = getattr(self, outputName, None)
-
-        if outputSet is not None:
-            outputSet.enableAppend()
-
-            return outputSet
-
-        outputSet = self._createOutputSet(outputName)
-        self._defineOutputs(**{outputName: outputSet})
-        self._store(outputSet)
-        # Last: the relation is written to the mapper, and the set only has
-        # an id in the mapper once it has been stored there.
-        self._defineTransformRelation(self.inputMovies, outputSet)
-
-        return outputSet
-
-    def _appendItems(self, outputName, items):
-        """ Append to the live set and persist it.
-
-        Under the lock: the generator thread may be creating steps at the same
-        time, and both touch the protocol's outputs. The lock is reentrant, so a
-        caller already holding it (the movie publish) does not deadlock.
-        """
-        if not items:
-            return
-
-        with self._lock:
-            outputSet = self._getOutputSet(outputName)
-            streamMode = Set.STREAM_CLOSED if self.finished else Set.STREAM_OPEN
-
-            for item in items:
-                outputSet.append(item)
-
-            outputSet.setStreamState(streamMode)
-            outputSet.write()
-            self._store(outputSet)
+        return bool(self._outstanding())
 
     # ------------------------------ PLOTS ------------------------------------
     def _updateGainPlot(self, force=False):
@@ -960,7 +932,12 @@ class HermesProtMovieGain(ProtStreamingBase, EMProtocol):
         return (int(movieId) - 1) % self.movieStep.get() == 0
 
     def _eligibleIds(self):
-        return {i for i in self.insertedIds if self.doGainProcess(i)}
+        """ A snapshot under the lock: the generator thread grows
+        insertedIds while a step or the collector asks for the eligible
+        ones, and a set may not be iterated while it changes.
+        """
+        with self._lock:
+            return {i for i in self.insertedIds if self.doGainProcess(i)}
 
     def _needsFinalGain(self):
         """ Whether a gain has to be established for the output movies. """
@@ -1166,11 +1143,18 @@ class HermesProtMovieGain(ProtStreamingBase, EMProtocol):
             return []
 
     def _writeManifest(self, movieIds, outputDir, gainImage):
-        """ Describe the batch for the program. Metadata only. """
-        entries = []
-        movies = self._openInputSet()
+        """ Describe the batch for the program. Metadata only.
 
-        try:
+        The input is read under the protocol's lock, and only the reading:
+        the streaming loop and the publishing read the same set from other
+        threads, and one sqlite connection cannot serve two of them at the
+        same time. The file is written outside it.
+        """
+        entries = []
+
+        with self._lock:
+            movies = self._openInputSet()
+
             for movieId in movieIds:
                 movie = movies.getItem('id', movieId)
 
@@ -1183,8 +1167,6 @@ class HermesProtMovieGain(ProtStreamingBase, EMProtocol):
                                 'filename': movie.getFileName(),
                                 'nFrames': movie.getNumberOfFrames() or 0,
                                 'gainImage': gainImage})
-        finally:
-            movies.close()
 
         if not entries:
             self.warning('No movie of this batch is left in the input set.')
@@ -1272,26 +1254,11 @@ class HermesProtMovieGain(ProtStreamingBase, EMProtocol):
         for outputName, ids in ((OUTPUT_MOVIES, self.publishedMovies),
                                 (OUTPUT_ESTIMATED_GAINS, self.publishedEstimated),
                                 (OUTPUT_RESIDUAL_GAINS, self.publishedResidual)):
-            outputSet = getattr(self, outputName, None)
-            fromFile = False
-
-            if outputSet is None:
-                fn = self._getPath(self._outputSetFile(outputName))
-
-                if not (exists(fn) and getsize(fn) > 0):
-                    continue
-
-                outputSet = self._possibleOutputs[outputName](filename=fn)
-                outputSet.loadAllProperties()
-                fromFile = True
-
-            try:
-                ids.update(item.getObjId() for item in outputSet)
-            finally:
-                # Only what this function opened; the live attribute stays
-                # connected for the appends that follow.
-                if fromFile:
-                    outputSet.close()
+            # The live attribute first, the file of the run if the output
+            # never became one (HermesStreamingBase._getPersistedOutputIds).
+            ids.update(self._getPersistedOutputIds(
+                outputName, self._possibleOutputs[outputName],
+                self._getPath(self._outputSetFile(outputName))))
 
         self.publishedOriented = bool(self.publishedOriented or
                                       getattr(self, OUTPUT_ORIENTED_GAINS, None))
