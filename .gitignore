@@ -15,3 +15,7 @@ __pycache__/
 *.so
 *~
 .pytest_cache/
+
+#### Coverage (the CI writes coverage.xml for SonarQube Cloud)
+.coverage
+coverage.xml

@@ -1,0 +1,55 @@
+# Analysis of the plugin with SonarQube Cloud (https://sonarcloud.io).
+#
+# What it needs to run:
+#   * the repository imported in SonarQube Cloud under the keys declared in
+#     sonar-project.properties,
+#   * the repository secret SONAR_TOKEN (a SonarQube Cloud analysis token).
+#
+# Pull requests opened from forks do not receive the secret, so the scan
+# step fails on those; analyses of branches and same-repository pull
+# requests, which is how this plugin is developed, work normally.
+name: SonarQube Cloud Analysis
+
+on:
+  push:
+    # devel is the default branch, so it is the reference against which
+    # SonarQube Cloud measures new code.
+    branches: [devel]
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  sonarqube:
+    name: Test and analyse
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history: blame information and new-code detection need it.
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install the plugin and the test tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          pip install pytest pytest-cov
+
+      # The numerical core (gaincore, dosestats, readers, imageio, envsetup)
+      # runs with numpy alone, and those are the tests that produce coverage
+      # here. The tests of the protocols need the Scipion 4 framework, which
+      # is not on PyPI yet: they error at collection and are passed over.
+      - name: Run the tests and collect coverage
+        continue-on-error: true
+        run: >
+          pytest hermes/tests -q -p no:warnings
+          --continue-on-collection-errors
+          --cov=hermes --cov-report=xml:coverage.xml
+
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@v9
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
