@@ -896,9 +896,11 @@ class HermesProtMovieGain(ProtStreamingBase, EMProtocol):
             return outputSet
 
         outputSet = self._createOutputSet(outputName)
-        self._defineTransformRelation(self.inputMovies, outputSet)
         self._defineOutputs(**{outputName: outputSet})
         self._store(outputSet)
+        # Last: the relation is written to the mapper, and the set only has
+        # an id in the mapper once it has been stored there.
+        self._defineTransformRelation(self.inputMovies, outputSet)
 
         return outputSet
 

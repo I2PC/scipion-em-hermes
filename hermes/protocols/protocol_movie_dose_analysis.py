@@ -665,11 +665,13 @@ class HermesProtMovieDoseAnalysis(ProtStreamingBase, EMProtocol):
             return outputSet
 
         outputSet = self._createOutputSet(outputName)
-        # The movies are not modified, they are judged: relating them to the
-        # input lets a CTF computed on one be extended to the other.
-        self._defineTransformRelation(self.inputMovies, outputSet)
         self._defineOutputs(**{outputName: outputSet})
         self._store(outputSet)
+        # The movies are not modified, they are judged: relating them to the
+        # input lets a CTF computed on one be extended to the other. The
+        # relation comes last because it is written to the mapper, and a set
+        # only has an id in the mapper once it has been stored.
+        self._defineTransformRelation(self.inputMovies, outputSet)
 
         return outputSet
 

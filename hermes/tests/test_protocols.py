@@ -104,7 +104,10 @@ class TestMovieDoseAnalysis(BaseTest):
         self.assertAlmostEqual(meanDose, 100.0 / PIXEL_SIZE ** 2, places=3)
 
     def test_a_wide_threshold_keeps_everything(self):
-        prot = self.runAnalysis(percentageThreshold=100.0)
+        # The bright movies hold four times the counts of the dim ones, so
+        # they sit 300% away from the reference the median picks (the dim
+        # majority): a threshold that wants to keep them has to clear that.
+        prot = self.runAnalysis(percentageThreshold=400.0)
         self.assertEqual(prot.outputMovies.getSize(), len(MOVIES))
         self.assertEqual(prot.outputMoviesDiscarded.getSize(), 0)
 
