@@ -26,7 +26,7 @@ from unittest import mock
 
 try:
     import pyworkflow.protocol.constants as cons  # as the protocol does
-    from ..constants import (GAIN_FILE_PATTERN, GAIN_SETUP_FILE,
+    from ..lib.constants import (GAIN_FILE_PATTERN, GAIN_SETUP_FILE,
                              GAIN_STATS_PATTERN)
     from ..protocols import (protocol_movie_gain as protocolModule,
                              HermesProtMovieGain)
@@ -390,7 +390,7 @@ class TestGainBatchFailure(_WithCleanup):
             self.assertIn(expected, args, args)
 
     def test_a_movie_with_a_result_is_not_run_again(self):
-        from ..constants import GAIN_STATS_PATTERN
+        from ..lib.constants import GAIN_STATS_PATTERN
 
         harness = _GainHarness(self.tmpDir)
         os.makedirs(self.gainsDir)

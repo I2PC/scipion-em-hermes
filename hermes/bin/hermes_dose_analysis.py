@@ -38,11 +38,11 @@ try:
 except ImportError:  # pragma: no cover - depends on the installation
     sys.path.insert(0, os.path.dirname(os.path.dirname(_HERE)))
 
-from hermes.constants import (DEFAULT_EER_FRAMES, DEFAULT_FRAMES_PER_MOVIE,
+from hermes.lib.constants import (DEFAULT_EER_FRAMES, DEFAULT_FRAMES_PER_MOVIE,
                               DEFAULT_MEMORY_BUDGET_MB, DEFAULT_WORKERS,
                               DOSE_FILE_PATTERN, READERS, READER_VITRIO)
-from hermes.dosestats import computeStats, dosePerAngstrom2, sampleFrames
-from hermes.readers import (FrameMeans, FrameRequest, createReader, isEer)
+from hermes.lib.dosestats import computeStats, dosePerAngstrom2, sampleFrames
+from hermes.lib.readers import (FrameMeans, FrameRequest, createReader, isEer)
 
 
 @dataclass

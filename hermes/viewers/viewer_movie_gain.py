@@ -17,7 +17,7 @@ from pyworkflow.viewer import DESKTOP_TKINTER, WEB_DJANGO
 from pyworkflow.protocol.params import LabelParam
 from pwem.viewers import EmProtocolViewer, ObjectView, showj
 
-from ..constants import (ATTR_GAIN_BACKEND, ATTR_GAIN_MAX, ATTR_GAIN_MEAN,
+from ..lib.constants import (ATTR_GAIN_BACKEND, ATTR_GAIN_MAX, ATTR_GAIN_MEAN,
                          ATTR_GAIN_MIN, ATTR_GAIN_STD)
 from ..protocols.protocol_movie_gain import (OUTPUT_ESTIMATED_GAINS,
                                              OUTPUT_MOVIES,

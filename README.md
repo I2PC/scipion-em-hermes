@@ -115,7 +115,7 @@ that correlates — a gain mounted in a different orientation than the metadata
 says is common, and correlating negatively means it is inverted. **Normalise**
 scales the result to mean 1, which is what Scipion expects of a gain.
 
-The numerical core is `hermes/gaincore.py`, a transcription of the Xmipp
+The numerical core is `hermes/lib/gaincore.py`, a transcription of the Xmipp
 `movie_estimate_gain` that is tested against a loop-by-loop reading of the C++.
 It runs on jax — on the GPU when the protocol has one, see **Use GPU** and **GPU
 devices** — and on numpy when jax is not in the environment of the programs.
@@ -183,14 +183,23 @@ image — a result without its image is discarded and estimated again.
 
 ```
 hermes/
-├── bin/hermes_dose_analysis.py   the program: a batch of movies in, one json per movie out
-├── bin/hermes_movie_gain.py      the program: a batch of movies in, one gain per movie out
-├── gaincore.py                   the arithmetic of the gain, no IO, unit tested
-├── dosestats.py                  the arithmetic of the dose, no IO, unit tested
-├── readers.py                    vitrio and image handler back-ends, one interface
-├── imageio.py                    mrc in and out, written atomically
+├── bin/                          the programs, launched with runJob
+│   ├── hermes_dose_analysis.py   a batch of movies in, one json per movie out
+│   ├── hermes_movie_gain.py      a batch of movies in, one gain per movie out
+│   └── hermes_extract_particles.py  a block of micrographs in, a stack per micrograph out
+├── lib/                          the modules the programs and protocols share
+│   ├── gaincore.py               the arithmetic of the gain, no IO, unit tested
+│   ├── dosestats.py              the arithmetic of the dose, no IO, unit tested
+│   ├── extractcore.py            the arithmetic of the extraction, no IO, unit tested
+│   ├── readers.py                vitrio and image handler back-ends, one interface
+│   ├── imageio.py                mrc in and out, written atomically
+│   ├── extractio.py              stacks and micrographs through vitrio
+│   ├── constants.py              the shared constants of the plugin
+│   ├── attributes.py             shared attribute helpers
+│   ├── streaming_base.py         the streaming machinery the protocols share
+│   ├── plots.py                  diagnostic plots
+│   └── bibtex.py                 the citation
 ├── envsetup.py                   creates the environment the programs run in
-├── plots.py                      diagnostic plots
 ├── protocols/                    the protocols
 ├── viewers/                      the viewers
 └── tests/

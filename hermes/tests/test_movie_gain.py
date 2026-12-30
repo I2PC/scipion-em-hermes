@@ -27,7 +27,7 @@ import unittest
 import numpy as np
 
 import hermes
-from hermes.constants import GAIN_FILE_PATTERN, GAIN_STATS_PATTERN
+from hermes.lib.constants import GAIN_FILE_PATTERN, GAIN_STATS_PATTERN
 
 NEEDS_READERS = (importlib.util.find_spec('vitrio') is not None
                  and importlib.util.find_spec('mrcfile') is not None)

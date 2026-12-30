@@ -40,14 +40,15 @@ except ImportError as ex:  # inside the hermes environment, and only there
 else:
     _frameworkError = ''
 
-from .constants import *  # noqa: F401,F403
+from .lib.constants import *  # noqa: F401,F403
 
 __version__ = '0.1.0'
 _logo = 'icon.png'
 _references = ['hermes2026']
 
 #: programs shipped in hermes/bin, used by validateInstallation
-SCRIPTS = ['hermes_dose_analysis.py', 'hermes_movie_gain.py']
+SCRIPTS = ['hermes_dose_analysis.py', 'hermes_movie_gain.py',
+           'hermes_extract_particles.py']
 
 logger = logging.getLogger('hermes')
 

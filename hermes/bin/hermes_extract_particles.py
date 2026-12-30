@@ -53,14 +53,14 @@ try:
 except ImportError:  # pragma: no cover - depends on the installation
     sys.path.insert(0, os.path.dirname(os.path.dirname(_HERE)))
 
-from hermes.constants import (DEFAULT_DUST_THRESHOLD, DEFAULT_EER_FRAMES,
+from hermes.lib.constants import (DEFAULT_DUST_THRESHOLD, DEFAULT_EER_FRAMES,
                               DEFAULT_MEMORY_CHUNK_MB, DEFAULT_OUTPUT_DTYPE,
                               DEFAULT_THREADS_PER_BLOCK, EXTRACT_DIR,
                               EXTRACT_FILE_PATTERN, OUTPUT_DTYPES,
                               READER_VITRIO, READERS, STACK_DIR,
                               STACK_FILE_PATTERN)
-from hermes.extractcore import MicrographExtractor
-from hermes.extractio import createExtractionIO
+from hermes.lib.extractcore import MicrographExtractor
+from hermes.lib.extractio import createExtractionIO
 
 #: set by the main thread so the workers can report without racing on stdout
 _lock = threading.Lock()

@@ -47,7 +47,7 @@ from pwem.objects import SetOfMovies
 from pwem.protocols import EMProtocol
 
 from .. import Plugin
-from ..constants import (ATTR_DIFF_DOSE, ATTR_GLOBAL_DOSE, ATTR_MAX_DOSE,
+from ..lib.constants import (ATTR_DIFF_DOSE, ATTR_GLOBAL_DOSE, ATTR_MAX_DOSE,
                          ATTR_MEAN_DOSE, ATTR_MIN_DOSE, ATTR_STD_DOSE,
                          ATTR_USING_EXPERIMENTAL, DEFAULT_BATCH_SIZE,
                          DEFAULT_EER_FRAMES, DEFAULT_FRAMES_PER_MOVIE,
@@ -56,9 +56,9 @@ from ..constants import (ATTR_DIFF_DOSE, ATTR_GLOBAL_DOSE, ATTR_MAX_DOSE,
                          DEFAULT_WORKERS, DEFAULT_WINDOW, DOSE_DIR,
                          DOSE_DIFF_PLOT, DOSE_FILE_PATTERN, DOSE_PLOT,
                          READER_VITRIO, WARNING_FILE)
-from ..dosestats import (acceptanceInterval, faultyPercentage,
+from ..lib.dosestats import (acceptanceInterval, faultyPercentage,
                          percentageDifference)
-from ..plots import plotDoseAnalysis, plotDoseAnalysisDiff
+from ..lib.plots import plotDoseAnalysis, plotDoseAnalysisDiff
 
 DOSE_SCRIPT = 'hermes_dose_analysis.py'
 OUTPUT_MOVIES = 'outputMovies'

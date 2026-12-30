@@ -47,14 +47,14 @@ try:
 except ImportError:  # pragma: no cover - depends on the installation
     sys.path.insert(0, os.path.dirname(os.path.dirname(_HERE)))
 
-from hermes import gaincore as gc
-from hermes.constants import (DEFAULT_EER_FRAMES, DEFAULT_FRAME_STEP,
+from hermes.lib import gaincore as gc
+from hermes.lib.constants import (DEFAULT_EER_FRAMES, DEFAULT_FRAME_STEP,
                               DEFAULT_GAIN_ITERATIONS, DEFAULT_MAX_SIGMA,
                               DEFAULT_MEMORY_BUDGET_MB, DEFAULT_SIGMA_STEP,
                               DEFAULT_WORKERS, GAIN_FILE_PATTERN,
                               GAIN_STATS_PATTERN, READERS, READER_VITRIO)
-from hermes.imageio import readImage, writeImage
-from hermes.readers import createReader, isEer
+from hermes.lib.imageio import readImage, writeImage
+from hermes.lib.readers import createReader, isEer
 
 
 # --------------------------------------------------------------------------

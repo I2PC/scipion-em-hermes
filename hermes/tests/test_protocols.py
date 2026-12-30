@@ -38,7 +38,7 @@ if pw.Config.getDomain() is None:
     # scipion.conf says pwem, and pwem is what defines SetOfMovies.
     pw.Config.setDomain('pwem')
 
-from ..constants import ATTR_MEAN_DOSE
+from ..lib.constants import ATTR_MEAN_DOSE
 from ..protocols import HermesProtMovieDoseAnalysis
 from .test_dose_analysis import writeMovie
 

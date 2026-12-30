@@ -21,7 +21,7 @@ import unittest
 
 import numpy as np
 
-from hermes import gaincore as gc
+from hermes.lib import gaincore as gc
 
 
 def referenceSmooth(hist, weights, axis, singleRef):

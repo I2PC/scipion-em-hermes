@@ -78,3 +78,7 @@
   was defined before the set was stored in the mapper, where it has no id yet, so
   the first publish of a run died with "Before adding a relation, the object
   should be stored in mapper". The relation is defined after the set is stored.
+* The auxiliary modules of the plugin - the numerical cores, the image and frame
+  IO, the shared constants, and the protocol helpers - moved from the root of the
+  package into hermes/lib, leaving the root with the package itself and the
+  environment setup.

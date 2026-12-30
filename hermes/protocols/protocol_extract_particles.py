@@ -63,13 +63,13 @@ from pwem.objects import Particle, SetOfParticles
 from pwem.protocols import EMProtocol
 
 from .. import Plugin
-from ..attributes import setAttribute
-from ..constants import (ATTR_LOCAL_AVERAGE, DEFAULT_DUST_THRESHOLD,
+from ..lib.attributes import setAttribute
+from ..lib.constants import (ATTR_LOCAL_AVERAGE, DEFAULT_DUST_THRESHOLD,
                          DEFAULT_MEMORY_CHUNK_MB, DEFAULT_MICROGRAPHS_PER_BLOCK,
                          DEFAULT_OUTPUT_DTYPE, DEFAULT_THREADS_PER_BLOCK,
                          EXTRACT_DIR, EXTRACT_FILE_PATTERN, OUTPUT_DTYPES,
                          STACK_DIR, STACK_FILE_PATTERN)
-from ..extractcore import evenBox
+from ..lib.extractcore import evenBox
 
 EXTRACT_SCRIPT = 'hermes_extract_particles.py'
 OUTPUT_PARTICLES = 'outputParticles'

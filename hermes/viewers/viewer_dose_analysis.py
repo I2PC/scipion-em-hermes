@@ -17,7 +17,7 @@ from pyworkflow.viewer import DESKTOP_TKINTER, WEB_DJANGO
 from pyworkflow.protocol.params import LabelParam
 from pwem.viewers import EmProtocolViewer, ObjectView, showj
 
-from ..constants import ATTR_DIFF_DOSE, ATTR_MEAN_DOSE, ATTR_STD_DOSE
+from ..lib.constants import ATTR_DIFF_DOSE, ATTR_MEAN_DOSE, ATTR_STD_DOSE
 from ..protocols.protocol_movie_dose_analysis import (OUTPUT_MOVIES,
                                                       OUTPUT_MOVIES_DISCARDED,
                                                       HermesProtMovieDoseAnalysis)

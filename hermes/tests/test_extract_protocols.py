@@ -64,7 +64,7 @@ if pw.Config.getDomain() is None:
     # scipion.conf says pwem, and pwem is what defines SetOfCoordinates.
     pw.Config.setDomain('pwem')
 
-from ..constants import ATTR_LOCAL_AVERAGE, EXTRACT_DIR
+from ..lib.constants import ATTR_LOCAL_AVERAGE, EXTRACT_DIR
 from ..protocols import HermesProtExtractParticles
 
 SHAPE = (96, 120)  # rows, cols of the synthetic micrographs

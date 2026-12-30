@@ -14,7 +14,7 @@
 """
 import unittest
 
-from hermes.dosestats import (acceptanceInterval, computeStats,
+from hermes.lib.dosestats import (acceptanceInterval, computeStats,
                               dosePerAngstrom2, faultyPercentage,
                               percentageDifference, sampleFrames)
 

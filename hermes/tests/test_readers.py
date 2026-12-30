@@ -17,7 +17,7 @@
 import importlib.util
 import unittest
 
-from ..readers import FrameMeans, FrameRequest, VitrioFrameReader
+from ..lib.readers import FrameMeans, FrameRequest, VitrioFrameReader
 
 NEEDS_VITRIO = importlib.util.find_spec('vitrio') is not None
 

@@ -26,7 +26,7 @@ import tempfile
 import unittest
 
 import hermes
-from hermes.constants import DOSE_FILE_PATTERN
+from hermes.lib.constants import DOSE_FILE_PATTERN
 
 NEEDS_READERS = (importlib.util.find_spec('vitrio') is not None
                  and importlib.util.find_spec('mrcfile') is not None)

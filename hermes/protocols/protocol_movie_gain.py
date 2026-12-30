@@ -65,7 +65,7 @@ from pwem.objects import Image, SetOfImages, SetOfMovies
 from pwem.protocols import EMProtocol
 
 from .. import Plugin
-from ..constants import (ATTR_GAIN_BACKEND, ATTR_GAIN_MAX, ATTR_GAIN_MEAN,
+from ..lib.constants import (ATTR_GAIN_BACKEND, ATTR_GAIN_MAX, ATTR_GAIN_MEAN,
                          ATTR_GAIN_MIN, ATTR_GAIN_STD, DEFAULT_EER_FRAMES,
                          DEFAULT_FRAME_STEP, DEFAULT_GAIN_BATCH_SIZE,
                          DEFAULT_GAIN_ITERATIONS, DEFAULT_MAX_SIGMA,
@@ -74,8 +74,8 @@ from ..constants import (ATTR_GAIN_BACKEND, ATTR_GAIN_MAX, ATTR_GAIN_MEAN,
                          GAIN_DIR, GAIN_FILE_PATTERN, GAIN_PLOT,
                          GAIN_SETUP_FILE, GAIN_STATS_PATTERN, ORIENTED_GAIN_FILE,
                          READERS, READER_VITRIO, RESIDUAL_DIR)
-from ..gaincore import jaxIsInstalled, orientationReport
-from ..plots import plotGainDispersion
+from ..lib.gaincore import jaxIsInstalled, orientationReport
+from ..lib.plots import plotGainDispersion
 
 GAIN_SCRIPT = 'hermes_movie_gain.py'
 

@@ -32,8 +32,8 @@ import warnings
 
 import numpy as np
 
-from ..constants import DT_FLOAT16, DT_FLOAT32
-from ..extractcore import (MicrographExtractor, backgroundMask, contrastRange,
+from ..lib.constants import DT_FLOAT16, DT_FLOAT32
+from ..lib.extractcore import (MicrographExtractor, backgroundMask, contrastRange,
                            downsampleFourier, evenBox, firstIndex,
                            invertContrast, lastIndex, normalizeRamp,
                            outlierMask, removeDust, windowPositions,

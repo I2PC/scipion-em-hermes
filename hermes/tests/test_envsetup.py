@@ -25,7 +25,7 @@ import unittest
 from unittest import mock
 
 from hermes import Plugin, envsetup
-from hermes.constants import HERMES_PYTHON, HERMES_VENV
+from hermes.lib.constants import HERMES_PYTHON, HERMES_VENV
 
 HERMES_DIR = os.path.dirname(os.path.abspath(envsetup.__file__))
 FRAMEWORK = ('pwem', 'pyworkflow')
@@ -221,8 +221,9 @@ class TheCoreNeedsNoFramework(unittest.TestCase):
     import inside a function is on purpose - that is how the image handler stays
     usable where the framework does exist - a top level one is not.
     """
-    MODULES = ['constants.py', 'gaincore.py', 'dosestats.py', 'readers.py',
-               'imageio.py']
+    MODULES = ['lib/constants.py', 'lib/gaincore.py', 'lib/dosestats.py',
+               'lib/readers.py', 'lib/imageio.py', 'lib/extractcore.py',
+               'lib/extractio.py']
 
     def test_the_modules_of_the_programs_never_import_the_framework(self):
         for module in self.MODULES:
