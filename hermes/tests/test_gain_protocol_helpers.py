@@ -500,5 +500,110 @@ class TestSetupGainSource(_WithCleanup):
         self.assertIsNone(harness._ensureSetupGain())
 
 
+class _FinishedHarness(_GainHarness):
+    """ Just what _updateFinishedState asks of the protocol. """
+
+    def __init__(self, tmpDir, estimated=(), residual=(), residualFailed=(),
+                 residualInserted=(), gainSetup=None):
+        super().__init__(tmpDir)
+        self.inputSize = 1
+        self.insertedIds = {1}
+        self.publishedMovies = {1}
+        self.streamClosed = True
+        self._discoveryDone = True
+        self.finished = False
+        self.gainSetup = gainSetup if gainSetup is not None else {'source': 'estimated'}
+        self.estimated = dict(estimated)
+        self.estimatedFailed = set()
+        self.residual = dict(residual)
+        self.residualFailed = set(residualFailed)
+        self._residualInserted = set(residualInserted)
+        self.estimateGain = _Param(True)
+        self.estimateResidualGain = _Param(True)
+        self.closed = []
+
+    def _closeOutputSet(self):
+        self.closed.append(True)
+
+    def getInputGain(self):
+        # these runs estimate the gain of the run; there is no external one
+        return None
+
+    def _eligibleIds(self):
+        return set(self.insertedIds)
+
+    def _needsFinalGain(self):
+        return protocolModule.HermesProtMovieGain._needsFinalGain(self)
+
+    def _residualRequested(self):
+        return protocolModule.HermesProtMovieGain._residualRequested(self)
+
+    def _pendingGainIds(self):
+        return protocolModule.HermesProtMovieGain._pendingGainIds(self)
+
+    def _pendingResidualIds(self):
+        return protocolModule.HermesProtMovieGain._pendingResidualIds(self)
+
+    def _outstanding(self):
+        return protocolModule.HermesProtMovieGain._outstanding(self)
+
+    def _updateFinishedState(self):
+        return protocolModule.HermesProtMovieGain._updateFinishedState(self)
+
+
+class TestFinishedState(_WithCleanup):
+    """ When the run is over.
+
+    The collector decides the run is over when nothing is outstanding, and the
+    generator stops when it is: that is the moment the outputs are closed. The
+    state that used to get it wrong was a residual step that had been inserted
+    but not yet finished - it is neither pending nor done, and the run was
+    declared over while the step was still writing its result, so the output
+    set was closed and finalized nine seconds before the result arrived.
+    """
+
+    def make(self, **kwargs):
+        return _FinishedHarness(self.tmpDir, **kwargs)
+
+    def test_a_running_residual_step_keeps_the_run_open(self):
+        # the step for movie 1 is inserted and running: no result yet
+        harness = self.make(residualInserted=(1,))
+
+        self.assertIn('1 movie(s) with the residual pending',
+                      harness._outstanding())
+        harness._updateFinishedState()
+
+        self.assertFalse(harness.finished)
+        self.assertEqual(harness.closed, [])
+
+    def test_a_collected_residual_closes_the_run(self):
+        harness = self.make(estimated={1: {'mean': 1.0}},
+                            residual={1: {'mean': 1.0}},
+                            residualInserted=(1,))
+
+        harness._updateFinishedState()
+
+        self.assertTrue(harness.finished)
+        self.assertEqual(harness.closed, [True])
+
+    def test_a_failed_residual_closes_the_run(self):
+        harness = self.make(estimated={1: {'mean': 1.0}},
+                            residualFailed=(1,), residualInserted=(1,))
+
+        harness._updateFinishedState()
+
+        self.assertTrue(harness.finished)
+
+    def test_a_gain_step_that_is_still_running_keeps_the_run_open(self):
+        # the gain has always counted a running batch as outstanding; pin it so
+        # the two sides do not drift apart again
+        harness = self.make(estimated=())
+
+        self.assertIn('1 movie(s) being estimated', harness._outstanding())
+        harness._updateFinishedState()
+
+        self.assertFalse(harness.finished)
+
+
 if __name__ == '__main__':
     unittest.main()

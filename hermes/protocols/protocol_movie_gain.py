@@ -736,11 +736,20 @@ class HermesProtMovieGain(ProtStreamingBase, EMProtocol):
         return self._eligibleIds() - self.estimated.keys() - self.estimatedFailed
 
     def _pendingResidualIds(self):
+        """ Residuals not yet accounted for: not collected and not failed.
+
+        A step that has been inserted but is still running counts here until its
+        result is in, which is how the gain above already behaves. Subtracting
+        _residualInserted instead made the run look finished the moment a step
+        was inserted, while the step was still writing its result: the outputs
+        were closed nine seconds before the last one of them arrived.
+        _insertResidualSteps keeps its own not-yet-inserted check, so a movie
+        still gets one step and only one.
+        """
         if not self._residualRequested():
             return set()
 
-        return self._eligibleIds() - self.residual.keys() \
-            - self.residualFailed - self._residualInserted
+        return self._eligibleIds() - self.residual.keys() - self.residualFailed
 
     # --------------------------- OUTPUT functions ----------------------------
     def _publishEstimatedGains(self):
