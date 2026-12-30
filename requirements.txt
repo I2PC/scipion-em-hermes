@@ -2,6 +2,7 @@ numpy
 matplotlib
 vitrio>=0.3
 mrcfile
+scipy
 # Dependencies of the plugin. They end up installed twice, on purpose: here, so
 # the protocols can run inside Scipion, and in the environment of the programs
 # ("python -m hermes.envsetup"), which is where the scripts of hermes/bin really

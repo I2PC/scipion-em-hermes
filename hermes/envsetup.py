@@ -61,7 +61,7 @@ import json, sys
 def probe(devices):
     info = {'executable': sys.executable,
             'python': '%d.%d.%d' % sys.version_info[:3]}
-    for name in ('numpy', 'mrcfile', 'vitrio', 'jax'):
+    for name in ('numpy', 'mrcfile', 'vitrio', 'scipy', 'jax'):
         try:
             module = __import__(name)
             info[name] = getattr(module, '__version__', 'unknown')
@@ -158,7 +158,7 @@ def requirements():
             return [line.split('#')[0].strip()
                     for line in fh if line.split('#')[0].strip()]
     except IOError:
-        return ['numpy', 'matplotlib', 'vitrio', 'mrcfile']
+        return ['numpy', 'matplotlib', 'vitrio', 'mrcfile', 'scipy']
 
 
 def jaxSpec(flavour):
@@ -200,6 +200,7 @@ def describe(info):
         return 'no environment (the binaries will run with the Scipion python)'
     parts = ['python %s' % info['python'],
              'numpy %s' % (info.get('numpy') or 'MISSING')]
+    parts.append('scipy %s' % (info.get('scipy') or 'MISSING, no mask can be made'))
     for name in ('mrcfile', 'vitrio'):
         if info.get(name):
             parts.append('%s %s' % (name, info[name]))

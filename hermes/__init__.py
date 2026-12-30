@@ -48,7 +48,7 @@ _references = ['hermes2026']
 
 #: programs shipped in hermes/bin, used by validateInstallation
 SCRIPTS = ['hermes_dose_analysis.py', 'hermes_movie_gain.py',
-           'hermes_extract_particles.py']
+           'hermes_extract_particles.py', 'hermes_create_mask.py']
 
 logger = logging.getLogger('hermes')
 
@@ -229,6 +229,10 @@ class Plugin(_PluginBase):
             logger.warning('jax is not available to the programs of hermes: the '
                            'gain estimation will run on cpu with numpy. For a '
                            'GPU run "python -m hermes.envsetup".')
+        elif info and not info.get('scipy'):
+            missing.append('scipy is not installed in %s, so the mask program '
+                           'of hermes cannot run; add it to the environment '
+                           'with "python -m hermes.envsetup".' % cls.getPython())
         elif info and not info.get('vitrio'):
             logger.warning('vitrio is not available to the programs of hermes: '
                            'hermes will use the slower "imagehandler" reader, '

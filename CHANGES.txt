@@ -117,3 +117,28 @@
   same time. The trigger data protocol no longer closes that shared input set
   on every poll: closing it detaches the mapper of the object the project
   itself uses.
+* Create 3D mask protocol (HermesProtCreateMask3D), not streaming: a mask
+  from the density of a volume (threshold, segmentation by number of voxels,
+  aminoacids or dalton mass, or Otsu's threshold; the map may be low-pass
+  filtered first, and may be compared with a second map, AND / OR / AND_NOT /
+  OR_NOT, which is how a subparticle is isolated) or from one of seven
+  geometrical shapes. One program, hermes/bin/hermes_create_mask.py, makes it
+  and applies all of the post-processing in one call - remove small pieces,
+  keep the largest, symmetrize, a morphological operation, extend, a soft
+  raised-cosine edge, a gaussian smoothing, and an inversion - rather than a
+  chain of programs through temporary files. The operations are functions in
+  hermes/lib/maskops.py and the protocol never reads a voxel.
+* Point groups and how to impose one on a volume, in hermes/lib/symmetries.py:
+  the names xmipp uses (Cn, Ci, Cs, Cnh, Cnv, Sn, Dn, Dnh, Dnv, T, Td, Th, O,
+  Oh, I and its five orientations and their h variants), closed under
+  composition so that a mask is averaged over the whole group and not only its
+  generators, and a symmetry file in xmipp's format accepted instead of a name.
+  The icosahedral axes are derived so that the five orientations point where
+  xmipp's do, which is checked against them. A mask symmetrized that way is
+  left alone if symmetrized again.
+* A mask is written narrow: as MRC bytes (int8) when it is binary and as MRC
+  half floats (float16) when it is soft, so a 512 cubed mask is a quarter of
+  what it would be as floats. The sampling rate goes in the MRC header.
+* hermes/lib/imageio.py reads and writes volumes as well as images, and
+  scipy is a declared dependency of the plugin: the mask program is numpy and
+  scipy over a volume, and it fails to install if scipy is not there.
