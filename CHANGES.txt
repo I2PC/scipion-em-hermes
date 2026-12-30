@@ -25,6 +25,13 @@
   from it before importing jax, which is what makes the card selection reach a
   python program. Without a GPU, without jax or without either, the same code
   runs on numpy and gives the same result.
+* The gain estimation matches xmipp_movie_estimate_gain pixel for pixel. The
+  transform takes the rank the C++ upper_bound gives - the last occurrence of a
+  value in the sorted line - not the stable sort rank. On a line with ties (a
+  quantized or masked movie) that was the source of a bright frame around the
+  border of the estimate and a gain that did not agree with the one Xmipp
+  produced, and it is what made the orientation of an external gain reference
+  come out wrong.
 * The programs of hermes/bin run in an environment of their own, created with
   "python -m hermes.envsetup" and found by the plugin on its own (HERMES_VENV,
   HERMES_PYTHON to say otherwise). jax needs a numpy Scipion is not pinned to and

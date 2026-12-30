@@ -183,12 +183,55 @@ class TestRanks(unittest.TestCase):
         self.assertEqual(list(ranks[:, 0]), [0, 1, 2])
 
 
+class TestTransformRanks(unittest.TestCase):
+    """ The rank the transform gathers with, on lines with ties. """
+
+    def testWithoutTiesItIsThePlainPosition(self):
+        rng = np.random.default_rng(11)
+        frame = rng.normal(size=(7, 9))
+
+        for axis in (0, 1):
+            hist = np.sort(frame, axis=axis)
+            self.assertTrue(np.array_equal(
+                gc.transformRanks(frame, hist, axis, np),
+                gc.frameRanks(frame, axis, np)))
+
+    def testEveryTiedPixelLandsOnTheLastOccurrence(self):
+        # The C++ rule: upper_bound minus one. All three pixels of value 1 take
+        # the place of the last of them (rank 2), not three different places.
+        frame = np.array([[1.0, 5.0], [1.0, 5.0], [1.0, 2.0]])
+        hist = np.sort(frame, axis=0)
+        ranks = gc.transformRanks(frame, hist, 0, np)
+
+        self.assertEqual(list(ranks[:, 0]), [2, 2, 2])
+        self.assertEqual(list(ranks[:, 1]), [2, 2, 0])
+
+    def testMatchesUpperBoundOnAQuantizedLine(self):
+        rng = np.random.default_rng(5)
+        # A 16-bit-ish frame: few distinct levels, so almost every pixel is a tie.
+        frame = rng.integers(0, 6, size=(40, 37)).astype(np.float64)
+
+        for axis in (0, 1):
+            hist = np.sort(frame, axis=axis)
+            ranks = gc.transformRanks(frame, hist, axis, np)
+
+            # upper_bound minus one, computed the long way, must agree.
+            for j in range(frame.shape[1 - axis]):
+                line = np.take(hist, j, axis=1 - axis)
+                values = np.take(frame, j, axis=1 - axis)
+                expected = np.searchsorted(line, values, side='right') - 1
+                got = np.take(ranks, j, axis=1 - axis)
+
+                self.assertTrue(np.array_equal(got, expected),
+                                'axis %d, line %d' % (axis, j))
+
+
 class TestAgainstTheCppReference(unittest.TestCase):
     """ The vectorized core against the loops of the binary. """
 
     def setUp(self):
         rng = np.random.default_rng(7)
-        # No repeated values: the tie handling is the one documented difference.
+        # No repeated values: ties are exercised on their own, below.
         self.frames = [rng.normal(50.0, 7.0, size=(13, 17)) for _ in range(3)]
 
     def testOneFrameWithTheSigmaSearched(self):
@@ -206,6 +249,24 @@ class TestAgainstTheCppReference(unittest.TestCase):
                                 % singleRef)
                 self.assertEqual(sigmaCol, refCol)
                 self.assertEqual(sigmaRow, refRow)
+
+    def testAQuantizedFrameWithTies(self):
+        """ A frame of few levels, where almost every pixel is a tie.
+
+        This is the case a 16-bit or masked movie gives. The transform must take
+        the C++ upper_bound rank (the last occurrence of a value), or a flat level
+        gets a slope invented inside it and the estimate comes out wrong.
+        """
+        rng = np.random.default_rng(31)
+        frame = rng.integers(0, 8, size=(23, 19)).astype(np.float64)
+        sigmas = gc.sigmaList(2.0, 0.5)
+
+        for singleRef in (False, True):
+            mine, _, _ = gc.frameIdeal(frame, sigmas, singleRef, np)
+            expected, _, _ = referenceFrameIdeal(frame, sigmas, singleRef)
+
+            self.assertTrue(np.allclose(mine, expected, rtol=1e-4),
+                            'tied frame differs (singleRef=%s)' % singleRef)
 
     def testTheWholeEstimationAgainstTheLoops(self):
         """ A gain of a movie, end to end: observed sum, ideal sum, quotient. """

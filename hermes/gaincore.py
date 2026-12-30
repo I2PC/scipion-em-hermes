@@ -52,12 +52,11 @@ was used" is part of a result and not of a log file.
 
 ## Differences with xmipp_movie_estimate_gain
 
-The algorithm is the one of the xmipp binary, down to the +-3 sigma window and to
-the factor 2 that accounts for the two directions. Three places differ on purpose:
+The algorithm is the one of the xmipp binary, down to the +-3 sigma window, the
+factor 2 that accounts for the two directions and the upper_bound rank of the
+transform (a line of tied pixels takes the last rank of the group, so a flat
+level stays flat; see transformRanks). Two places differ on purpose:
 
-* ties inside a row or column are resolved by the order the pixels appear in,
-  where the C++ upper_bound gives all of them the last rank of the group. The
-  difference is bounded by one rank and is gone after the histogram smoothing.
 * the affine warp of the orientation search is done with exact 90 degree
   rotations, a horizontal mirror and an integer roll, because those are the only
   transforms the search ever considers; interpolating them was paying for
@@ -339,6 +338,57 @@ def frameRanks(frame, axis, xp):
     return _argsort(xp, order, axis)
 
 
+def lastOccurrenceRanks(sortedLine, axis, xp):
+    """ For each rank, the rank of the LAST value equal to it in the sorted line.
+
+    The C++ transform picks, with upper_bound, the last element not greater than
+    the pixel, so a line full of ties (a 16-bit movie, a masked frame) must map
+    every tied pixel to the same place. A run of equal values ends exactly where
+    the value changes, so this scans, from the far end, for the first such change
+    at or after each rank.
+    """
+    length = sortedLine.shape[axis]
+
+    slNext = [slice(None)] * 2
+    slCur = [slice(None)] * 2
+    slNext[axis] = slice(1, None)
+    slCur[axis] = slice(0, -1)
+    changed = sortedLine[tuple(slNext)] != sortedLine[tuple(slCur)]
+
+    if axis == 0:
+        isLast = xp.concatenate(
+            [changed, xp.ones((1,) + changed.shape[1:], dtype=bool)], axis=0)
+        coord = xp.arange(length).reshape(
+            (length,) + (1,) * (sortedLine.ndim - 1))
+    else:
+        isLast = xp.concatenate(
+            [changed, xp.ones(changed.shape[:1] + (1,), dtype=bool)], axis=1)
+        coord = xp.arange(length).reshape(
+            (1,) * (sortedLine.ndim - 1) + (length,))
+
+    boundary = xp.where(isLast, coord, xp.full(sortedLine.shape, length))
+
+    return xp.flip(xp.minimum.accumulate(xp.flip(boundary, axis=axis),
+                                         axis=axis), axis=axis)
+
+
+def transformRanks(frame, sortedLine, axis, xp):
+    """ The rank the transform gathers with: for each pixel, the position of the
+    LAST value equal to it in the sorted line - the rule of the C++ upper_bound.
+
+    Two stages: the pixel's own sorted position (frameRanks) selects its value,
+    and lastOccurrenceRanks tells where the run of that value ends. On a line
+    with no ties the second stage does nothing and the rank is the plain
+    position; on a quantized movie, where almost every pixel is a tie, it is what
+    keeps a flat level flat instead of giving each tied pixel its own place and
+    inventing a slope.
+    """
+    stable = frameRanks(frame, axis, xp)
+
+    return xp.take_along_axis(lastOccurrenceRanks(sortedLine, axis, xp), stable,
+                              axis)
+
+
 def smoothHistograms(hist, weights, axis, singleRef=False, xp=np):
     """ Average the histograms of the neighbouring lines with a Gaussian.
 
@@ -450,7 +500,7 @@ def bestSigma(hist, ranks, sigmas, direction, singleRef=False, xp=np):
 def _directionIdeal(frame, sigmas, direction, singleRef, xp):
     axes = DIRECTIONS[direction]
     hist = xp.sort(frame, axis=axes['gatherAxis'])
-    ranks = frameRanks(frame, axes['gatherAxis'], xp)
+    ranks = transformRanks(frame, hist, axes['gatherAxis'], xp)
 
     return bestSigma(hist, ranks, sigmas, direction, singleRef, xp)
 
