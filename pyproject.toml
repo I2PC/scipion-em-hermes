@@ -24,6 +24,15 @@ keywords = ["scipion", "cryoem", "quality control", "dose", "movie", "streaming"
 Homepage = "https://github.com/scipion-em/scipion-em-hermes"
 Issues = "https://github.com/scipion-em/scipion-em-hermes/issues"
 
+[tool.scipionweb]
+display_name = "Hermes"
+summary = "Lightweight, pure-python quality control protocols for cryo-EM movies"
+# The plugin page takes this as the logo. It is a URL, not a path: the
+# backend serves no local files of a devel plugin, so it points at the icon
+# in the public repository. The reference is the branch, so the web icon
+# follows the icon as it is updated in the repository.
+logo = "https://raw.githubusercontent.com/I2PC/scipion-em-hermes/devel/hermes/icon.png"
+
 [tool.setuptools.dynamic]
 version = {attr = "hermes.__version__"}
 dependencies = {file = ["requirements.txt"]}
