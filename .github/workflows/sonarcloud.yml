@@ -22,6 +22,11 @@ jobs:
   sonarqube:
     name: Test and analyse
     runs-on: ubuntu-latest
+    env:
+      # A step's if cannot read the secrets context, so the presence of the
+      # token is mapped to env (as a boolean, never the token itself) and
+      # the scan step reads that.
+      SonarTokenIsSet: ${{ secrets.SONAR_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -49,7 +54,11 @@ jobs:
           --continue-on-collection-errors
           --cov=hermes --cov-report=xml:coverage.xml
 
+      # Until the repository is imported in SonarQube Cloud and SONAR_TOKEN
+      # exists as a secret, the scan skips itself and the workflow stays
+      # green on the tests alone; adding the secret activates it.
       - name: SonarQube Scan
+        if: ${{ env.SonarTokenIsSet == 'true' }}
         uses: SonarSource/sonarqube-scan-action@v9
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
