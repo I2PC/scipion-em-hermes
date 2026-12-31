@@ -52,7 +52,8 @@ from hermes.lib.constants import (DEFAULT_EER_FRAMES,
                                   DEFAULT_MC_ITERATIONS, DEFAULT_MC_PATCHES,
                                   DEFAULT_MC_TOLERANCE, DEFAULT_MEMORY_BUDGET_MB,
                                   DEFAULT_WORKERS, MC_DIR, MC_FILE_PATTERN,
-                                  MC_MIC_SUFFIX, MC_PLOT_SUFFIX, READERS,
+                                  MC_MIC_SUFFIX, MC_MIC_SUFFIX_EVN,
+                                  MC_MIC_SUFFIX_ODD, MC_PLOT_SUFFIX, READERS,
                                   READER_VITRIO)
 from hermes.lib.readers import createReader, isEer
 
@@ -578,6 +579,12 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
         return None, {'nFrames': nFrames, 'error': None}
 
     image = None
+    # Dose weighting, when the set carries the inputs: the dose per frame and
+    # the voltage, together with the pixel size. A missing one skips it, as
+    # the reference does. It only changes the summed micrographs, never the
+    # alignment, which runs on the unweighted frames.
+    hasDose = (params.dosePerFrame > 0 and params.kV > 0
+               and params.pixelSize > 0)
 
     if params.hasPatches:
         t0 = begin('patchAlign')
@@ -585,24 +592,46 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
         # the patch stage works on the straightened real stack; the transform it
         # came from is another 900 MB it does not need to carry
         xcfFft = None
-        grid = mc.PatchGrid.of(xcf, params.patches)
+        grid = mc.PatchGrid.of(xcf, params.patches,
+                               overlap=params.patchOverlap)
         patch = mc.relativePatchShifts(
             mc.patchShifts(framesReal, grid, params, result['binXcf']))
         bad = mc.badPatches(patch, grid)
         mark('patchAlign', t0)
 
+        if hasDose:
+            # a weight is an amplitude in the spectrum and a shift is a phase,
+            # so the two commute: weight the straightened stack, then sum
+            framesReal = mc.doseWeightedStack(framesReal, xcf, shape,
+                                              params.pixelSize,
+                                              params.dosePerFrame, params.kV)
+
         if stage >= 5:
             t0 = begin('sum')
-            image = mc.patchSum(framesReal, patch, grid, out, shape, bad)
+            summed = mc.patchSum(framesReal, patch, grid, out, shape, bad,
+                                 split=params.splitEvenOdd)
     else:
         if stage >= 5:
             t0 = begin('sum')
-            image = mc.alignedSum(jnp.asarray(outHost), result['shifts'], out,
-                                  shape)
+            weights = None
+
+            if hasDose:
+                weights = jnp.asarray(
+                    mc.doseWeights(np.arange(nFrames), nFrames, out, shape,
+                                   params.pixelSize, params.dosePerFrame,
+                                   params.kV))
+
+            summed = mc.alignedSum(jnp.asarray(outHost), result['shifts'],
+                                   out, shape, weights=weights,
+                                   split=params.splitEvenOdd)
 
     if stage < 5:
         return None, {'nFrames': nFrames, 'error': None}
 
+    if params.splitEvenOdd:
+        image, imageOdd, imageEvn = summed
+    else:
+        image = summed
     jax.block_until_ready(image)
     mark('sum', t0)
 
@@ -612,20 +641,27 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
     t0 = begin('write')
     root = os.path.basename(path).rsplit('.', 1)[0]
     pixOut = params.pixelSize * params.binFactor
+    sums = [(MC_MIC_SUFFIX, image)]
 
-    # Anisotropic magnification, if asked for: a resample of the final sum
+    if params.splitEvenOdd:
+        sums += [(MC_MIC_SUFFIX_ODD, imageOdd), (MC_MIC_SUFFIX_EVN, imageEvn)]
+
+    # Anisotropic magnification, if asked for: a resample of each final sum
     # (never of the frames or the shifts), so the output pixel size shrinks by
     # the stretch. Off by default - equal scale factors - and then this is a
     # no-op and the pixel size is the ordinary binned one.
-    stretched = mc.correctMag(image, params.magMaj, params.magMin,
-                              params.magAng)
-
-    if stretched is not None:
-        image = stretched
+    if abs(params.magMaj / params.magMin - 1.0) >= 1e-5:
         pixOut = pixOut / max(params.magMaj, params.magMin)
 
-    writeMrc(os.path.join(outDir, root + MC_MIC_SUFFIX), image, pixOut,
-             micDtype)
+    for suffix, img in sums:
+        stretched = mc.correctMag(img, params.magMaj, params.magMin,
+                                  params.magAng)
+
+        if stretched is not None:
+            img = stretched
+
+        writeMrc(os.path.join(outDir, root + suffix), img, pixOut, micDtype)
+
     # The drift plot is in angstroms of the input grid - how far the specimen
     # physically moved - which the resample does not change; it keeps the
     # ordinary binned pixel size.
@@ -643,6 +679,10 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
         'ref': int(result.get('ref') or 0),
         'iterations': int(result['iterations']),
         'outShape': [int(out.ny), int(out.nx)],
+        'micrographOdd': (os.path.basename(root + MC_MIC_SUFFIX_ODD)
+                          if params.splitEvenOdd else None),
+        'micrographEvn': (os.path.basename(root + MC_MIC_SUFFIX_EVN)
+                          if params.splitEvenOdd else None),
         'error': None}
 
     # The local correction, kept so it can be reproduced downstream (the same
@@ -650,14 +690,21 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
     # patch of every frame, in px of the xcf grid, flattened frame-major as
     # (nFrames, nPatches, 2); `patchGrid` says how to read it back:
     # [patchX, patchY, patX, patY, planeNx, planeNy, nFrames, nPatches]. The
-    # bad-patch flags and the blend are not stored - both are a deterministic
-    # function of these shifts and this grid, so badPatches() rebuilds them.
+    # shifts are measured at the patch centres, so `patchCenters` stores them
+    # too, flattened as (nPatches, 2) in the same xcf px: they are where the
+    # displacements must be applied, and storing them frees the reader from
+    # re-deriving the grid (which would need the overlap and the border
+    # clamping rule). The bad-patch flags and the blend are not stored - both
+    # are a deterministic function of these shifts and this grid, so
+    # badPatches() rebuilds them.
     if params.hasPatches:
         result['patchShifts'] = np.asarray(patch, dtype=np.float64).ravel().tolist()
         result['patchGrid'] = [int(grid.patches[0]), int(grid.patches[1]),
                                int(grid.size[1]), int(grid.size[0]),
                                int(grid.plane.nx), int(grid.plane.ny),
                                int(nFrames), int(len(grid.starts))]
+        result['patchCenters'] = np.asarray(grid.centres,
+                                           dtype=np.int64).ravel().tolist()
 
     return os.path.basename(root + MC_MIC_SUFFIX), result
 
@@ -727,21 +774,30 @@ def main(argv=None):
         pixelSize=float(entries[0]['samplingRate']),
         binFactor=args.bin_factor, tolerance=args.tol, group=args.group,
         groupLocal=args.group_local, patches=tuple(args.patch),
+        patchOverlap=args.patch_overlap,
         iterations=args.iterations, bFactor=args.b_factor,
         phaseOnly=args.phase_only,
-        magMaj=args.mag_maj, magMin=args.mag_min, magAng=args.mag_ang)
+        magMaj=args.mag_maj, magMin=args.mag_min, magAng=args.mag_ang,
+        splitEvenOdd=args.split_even_odd,
+        dosePerFrame=args.dose_per_frame, kV=args.kv)
 
     reader = buildReader(args, cache=len(todo))
     gain = loadGain(args.gain)
     aligned = 0
     timings = []
+    # The mag resample (the same test as in alignMovie's write section) divides
+    # the output pixel by the larger scale factor, and the database has to say
+    # the pixel size the micrograph on disk actually carries.
+    pixScale = (max(args.mag_maj, args.mag_min)
+                if abs(args.mag_maj / args.mag_min - 1.0) >= 1e-5 else 1.0)
 
     for entry in todo:
         base = {'id': int(entry['id']),
                 'filename': entry['filename'],
                 'samplingRate': float(entry['samplingRate']),
                 'binFactor': args.bin_factor,
-                'micSamplingRate': float(entry['samplingRate']) * args.bin_factor,
+                'micSamplingRate': float(entry['samplingRate'])
+                * args.bin_factor / pixScale,
                 'nFrames': 0, 'shifts': None, 'ref': None, 'iterations': None,
                 'outShape': None, 'micrograph': None,
                 'error': None, 'reader': reader.name}

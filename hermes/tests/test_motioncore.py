@@ -32,10 +32,10 @@ except ImportError:  # pragma: no cover - jax lives in the plugin's venv
     raise unittest.SkipTest('the alignment core needs jax')
 
 from ..lib.motioncore import (MotionParams, PatchGrid, Plane,
-                              alignedSum, alignMovie, badPatches, cropFft,
-                              despikeShifts, fftAndCrop, frameGroups,
-                              interpGroups, makeRelative, peakShifts,
-                              smoothShifts, truncateDecimals)
+                              alignedSum, alignMovie, badPatches, correctMag,
+                              cropFft, despikeShifts, doseWeights, fftAndCrop,
+                              frameGroups, interpGroups, makeRelative,
+                              peakShifts, smoothShifts, truncateDecimals)
 
 
 def shiftedFrames(trajectory, dim=256, seed=3, sigma=2.0):
@@ -238,6 +238,78 @@ class TestAlignMovie(unittest.TestCase):
 
         self.assertGreater(highPass(image), 1.2 * highPass(unshifted))
 
+    def test_split_even_odd_reconstructs_the_sum(self):
+        result = alignMovie(self.fft, (256, 256), self.params)
+        out = Plane.binned((256, 256), 2.0)
+        outFft = cropFft(self.fft, out)
+        main, odd, evn = alignedSum(outFft, result['shifts'], out,
+                                    (256, 256), scaling='mean', split=True)
+        n = self.frames.shape[0]
+        nOdd = (n + 1) // 2
+        nEvn = n - nOdd
+        # With 'mean' (no clamping) the three sums are the same three
+        # accumulators scaled by their own counts, so the whole is the two
+        # halves recombined: n*main = nOdd*odd + nEvn*evn.
+        np.testing.assert_allclose(nOdd * np.asarray(odd)
+                                   + nEvn * np.asarray(evn),
+                                   n * np.asarray(main), rtol=1e-4,
+                                   atol=1e-3)
+
+
+class TestDoseWeights(unittest.TestCase):
+
+    def setUp(self):
+        self.plane = Plane(ny=128, nx=128)
+        self.raw = (256, 256)  # a factor two crop of the raw frames
+
+    def test_dc_unweighted_and_late_frames_attenuated_high_k(self):
+        w = doseWeights(np.arange(10), 10, self.plane, self.raw, 0.5, 1.0,
+                        300.0)
+        self.assertEqual(w.shape, (10, self.plane.ny, self.plane.nx // 2 + 1))
+        # DC is never weighted
+        np.testing.assert_array_equal(w[:, 0, 0], 1.0)
+        self.assertTrue((w > 0).all() and (w <= 1.0 + 1e-6).all())
+        # high frequency: the last (most damaged) frame weighs less than the
+        # first, and the same frame weighs less at high than low frequency
+        self.assertLess(w[-1, 0, -1], w[0, 0, -1])
+        self.assertLess(w[5, 0, -1], w[5, 0, 5])
+
+    def test_unit_quadrature_sum(self):
+        # the set of weights has unit quadrature sum per frequency: the
+        # weighted sum keeps the noise of one unweighted frame (DC aside,
+        # which the reference leaves unweighted)
+        w = doseWeights(np.arange(10), 10, self.plane, self.raw, 1.0, 1.0,
+                        300.0)
+        s = (w ** 2).sum(axis=0)
+        self.assertLess(abs(s[10, 10] - 1.0), 1e-4)
+        self.assertLess(abs(s[0, -1] - 1.0), 1e-4)
+
+
+class TestMagCorrection(unittest.TestCase):
+
+    def test_equal_scales_are_a_noop(self):
+        img = np.random.default_rng(3).random((64, 64)).astype(np.float32)
+        self.assertIsNone(correctMag(img, 1.0, 1.0, 30.0))
+
+    def test_stretch_longer_along_the_major_axis(self):
+        # a horizontal bar, stretched by 2 along the major (horizontal) axis,
+        # should double its width and keep its height
+        img = np.zeros((128, 128), dtype=np.float32)
+        img[60:68, 44:84] = 1.0
+        out = correctMag(img, 2.0, 1.0, 0.0)
+        self.assertIsNotNone(out)
+
+        def extent(im):
+            cols = np.where(im[64, :] > 0.5)[0]
+            rows = np.where(im[:, 64] > 0.5)[0]
+            return (cols.max() - cols.min(), rows.max() - rows.min())
+
+        inW, inH = extent(img)
+        outW, outH = extent(out)
+        self.assertGreater(outW, inW)
+        self.assertAlmostEqual(outW / inW, 2.0, delta=0.25)
+        self.assertAlmostEqual(outH, inH, delta=2.0)
+
 
 class TestPatchTools(unittest.TestCase):
 
@@ -273,6 +345,31 @@ class TestPatchTools(unittest.TestCase):
         quiet = np.full((1, 4, 2), 0.15, dtype=np.float32)
         bad = np.asarray(badPatches(jnp.asarray(quiet), grid))
         self.assertFalse(bad.any())
+
+    def test_patch_overlap_grows_the_patch_keeps_the_centres(self):
+        plain = PatchGrid.of(Plane(ny=512, nx=512), (4, 4))
+        overlapped = PatchGrid.of(Plane(ny=512, nx=512), (4, 4), overlap=20)
+        self.assertEqual(overlapped.patches, plain.patches)
+        # a 20% overlap shrinks the tiling step to 0.8 of the patch, so each
+        # patch is a quarter bigger per axis (128 -> 160 here)
+        self.assertEqual(plain.size, (128, 128))
+        self.assertEqual(overlapped.size, (160, 160))
+        # the centres stay at the tiling cells' middles wherever the bigger
+        # patch still fits; at the frame border it clamps inwards, as the
+        # patch cannot hang over the edge
+        plainC = dict(enumerate(map(tuple, plain.centres)))
+        overC = dict(enumerate(map(tuple, overlapped.centres)))
+        for index, centre in plainC.items():
+            i, j = index % 4, index // 4
+            if 0 < i < 3 and 0 < j < 3:
+                self.assertEqual(overC[index], centre)
+            else:
+                self.assertLessEqual(abs(overC[index][0] - centre[0]), 80)
+                self.assertLessEqual(abs(overC[index][1] - centre[1]), 80)
+        # and zero overlap reproduces the plain grid exactly
+        none = PatchGrid.of(Plane(ny=512, nx=512), (4, 4), overlap=0)
+        self.assertEqual(none.size, plain.size)
+        np.testing.assert_array_equal(none.centres, plain.centres)
 
 
 if __name__ == '__main__':

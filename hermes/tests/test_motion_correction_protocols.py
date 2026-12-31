@@ -179,11 +179,13 @@ class TestMotionCorrection(BaseTest):
         prot = self.runCorrection(patchX=2, patchY=2)
         self.assertEqual(prot.outputMicrographs.getSize(), len(TRAJECTORIES))
 
-        # The local correction travels with the movie: the patch shift grid and
-        # the geometry to read it back, as columns of the alignment.
+        # The local correction travels with the movie: the patch shifts, the
+        # centres they were measured at, and the geometry to read them back,
+        # as columns of the alignment.
         alignment = next(iter(prot.outputMovies)).getAlignment()
         self.assertTrue(hasattr(alignment, '_patchShifts')
-                        and hasattr(alignment, '_patchGrid'))
+                        and hasattr(alignment, '_patchGrid')
+                        and hasattr(alignment, '_patchCenters'))
         nPatches = 2 * 2
         self.assertEqual(len(alignment._patchShifts), N_FRAMES * nPatches * 2)
         # A new CsvList reads back as strings (the flat hydrator has no pType
@@ -197,6 +199,13 @@ class TestMotionCorrection(BaseTest):
         # the shifts are numeric, not just parseable
         self.assertTrue(all(isinstance(float(v), float)
                             for v in alignment._patchShifts))
+        # one centre per patch, one pair each, inside the plane it refers to
+        centers = [int(v) for v in alignment._patchCenters]
+        self.assertEqual(len(centers), nPatches * 2)
+        planeNx, planeNy = grid[4], grid[5]
+        self.assertTrue(all(0 <= centers[2 * p] < planeNx
+                            and 0 <= centers[2 * p + 1] < planeNy
+                            for p in range(nPatches)))
 
     def test_outputs_close_when_the_input_is_over(self):
         prot = self.runCorrection()

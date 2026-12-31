@@ -750,12 +750,97 @@ def correctMag(image, scaleMaj: float, scaleMin: float, angDeg: float):
     return out
 
 
+def _doseKvFactor(kV: float) -> float:
+    """ MotionCor3's empirical kV scaling of the critical dose. """
+    if kV >= 300:
+        return 1.0
+    if kV >= 200:
+        return 0.002 * (kV - 200) + 0.8
+    if kV >= 120:
+        return 0.004375 * (kV - 120) + 0.45
+
+    return 0.45
+
+
+def doseWeights(frameIdx, nFrames: int, plane: Plane, rawShape: Sequence[int],
+                pixelSize: float, dosePerFrame: float,
+                kV: float) -> np.ndarray:
+    """ Dose weighting of the Fourier frames, MotionCor3's -FmDose.
+
+    Each frame is multiplied, per Fourier pixel, by
+    exp(-0.5 * D_frame / D_crit(k)) - the Grant and Henderson critical dose
+    law - so a late frame, more damaged by the beam, contributes less at high
+    resolution, and the weights are normalised per frequency so the set of
+    them has unit quadrature sum and the weighted sum keeps the noise of one
+    unweighted frame. `frameIdx` is the 0-based index of each frame and
+    `plane` a Fourier crop of the raw frames of `rawShape`, so a coefficient
+    at column j carries j cycles of the RAW frame and its spatial frequency
+    is j / (rawNx * pixelSize) 1/A.
+
+    The accumulated dose is arithmetic in the frame index, so the normalising
+    sum of the squares of the weights is a geometric series, computed, not
+    accumulated. DC is unweighted, as the reference leaves it.
+    """
+    ny, nx = plane.ny, plane.nx
+    rawNy, rawNx = rawShape
+    cmpY, cmpX = plane.cmp
+    kx = np.arange(cmpX, dtype=np.float64)[None, :] / (rawNx * pixelSize)
+    kyRaw = np.arange(cmpY, dtype=np.float64)[:, None]
+    ky = np.where(kyRaw > cmpY // 2, kyRaw - cmpY, kyRaw) / (rawNy * pixelSize)
+    k = np.sqrt(kx * kx + ky * ky)
+    dCrit = (0.24499 * np.power(k + 1e-12, -1.6649) + 2.8141
+             ) * _doseKvFactor(kV)
+    dCrit[0, 0] = np.inf
+    a = dosePerFrame / dCrit
+    # sum of exp(-a (i+1)) over the movie's frames: a geometric series. DC
+    # carries a = 0, where the series sums to nFrames; the closed form would
+    # divide 0 by 0 there, so its a is nudged to something tiny - its weight
+    # is forced to one below anyway.
+    aNorm = a.copy()
+    aNorm[0, 0] = 1e-12
+    norm = np.sqrt(np.exp(-aNorm) * (1.0 - np.exp(-aNorm * nFrames))
+                   / (1.0 - np.exp(-aNorm)))
+    dose = (np.asarray(frameIdx, dtype=np.float64) + 1.0) * dosePerFrame
+    w = np.exp(-0.5 * dose[:, None, None] / dCrit[None, :, :]) / norm[None]
+    w[..., 0, 0] = 1.0
+
+    return w.astype(np.float32)
+
+
+def doseWeightedStack(frames: jnp.ndarray, plane: Plane, rawShape: Sequence[int],
+                      pixelSize: float, dosePerFrame: float,
+                      kV: float) -> jnp.ndarray:
+    """ The same frames, each one multiplied in Fourier by its dose weight.
+
+    A weight is an amplitude in the spectrum and a shift is a phase, and the
+    two commute, so weighting the straightened stack before the local sum
+    gives the reference's weighted sum. One chunk at a time, as the memory
+    allows; the arithmetic on the transform is float32 and the storage keeps
+    the stack's own (half) precision.
+    """
+    n = frames.shape[0]
+    out = []
+
+    for part in _chunks(n, CHUNK_SIZE):
+        w = doseWeights(np.arange(part.start, part.stop), n, plane, rawShape,
+                        pixelSize, dosePerFrame, kV)
+        moved = jnp.fft.irfft2(
+            jnp.fft.rfft2(frames[part].astype(jnp.float32))
+            * jnp.asarray(w), s=(plane.ny, plane.nx))
+
+        out.append(moved.astype(frames.dtype))
+
+    return jnp.concatenate(out)
+
+
 def alignedSum(outFft: jnp.ndarray,
                shifts: jnp.ndarray,
                outShape: Sequence[int],
                rawShape: Sequence[int],
                scaling: str = 'mc3',
-               chunkSize: int = CHUNK_SIZE) -> jnp.ndarray:
+               chunkSize: int = CHUNK_SIZE,
+               weights: Optional[jnp.ndarray] = None,
+               split: bool = False):
     """ The corrected micrograph: the frames, moved back, and added.
 
     Cropping a transform and shifting it are both operations on the Fourier
@@ -782,6 +867,12 @@ def alignedSum(outFft: jnp.ndarray,
         'mean' the average frame: the same crop factor undone, divided by the
                number of frames, nothing clamped. The honest picture, and a
                different number.
+
+    `weights`, when given, is the dose weight of every frame, on this grid, so
+    the sum is the reference's dose-weighted one. `split` adds the sums of the
+    odd and the even frames to the sum of all of them - the frames are aligned
+    once, here, and only the adding splits, which is exactly what the reference
+    does (0-based even index is the 1-based odd frame).
     """
     raw, out = Plane.fromShape(rawShape), Plane.fromShape(outShape)
     freqs = Frequencies.of(out)
@@ -789,27 +880,55 @@ def alignedSum(outFft: jnp.ndarray,
                           dtype=jnp.float32)
     shifts = jnp.asarray(shifts, dtype=jnp.float32)
     total = jnp.zeros(out.cmp, dtype=jnp.complex64)
+    totalOdd = totalEvn = None
+
+    if split:
+        totalOdd = jnp.zeros(out.cmp, dtype=jnp.complex64)
+        totalEvn = jnp.zeros(out.cmp, dtype=jnp.complex64)
 
     for part in _chunks(outFft.shape[0], chunkSize):
         # a shift is a distance: on a coarser grid it is fewer pixels
-        total = total + (outFft[part] * freqs.ramp(-shifts[part] / binFactor)).sum(axis=0)
+        moved = outFft[part] * freqs.ramp(-shifts[part] / binFactor)
 
-    image = jnp.fft.irfft2(total, s=(out.ny, out.nx))
-    # A Fourier crop keeps the DC coefficient and inverse-transforms it on the
-    # smaller grid, so the picture comes back with its mean scaled by the area
-    # ratio of the two grids - a crop is not a decimation, and the unnormalised
-    # inverse of the reference does not fix it either. Both scalings are on the
-    # right side of this: 'mc3' is what the reference writes (the sum, times the
-    # same area ratio, negatives clamped), 'mean' the honest average frame.
-    area = (out.ny * out.nx) / float(raw.ny * raw.nx)
-    image = image * area
+        if weights is not None:
+            moved = moved * weights[part]
 
-    if scaling == 'mean':
-        return image / outFft.shape[0]
-    if scaling != 'mc3':
-        raise ValueError('unknown scaling "%s", use "mc3" or "mean"' % scaling)
+        total = total + moved.sum(axis=0)
 
-    return jnp.maximum(image, 0.0)
+        if split:
+            # 0-based even index is the 1-based odd frame
+            parity = (part.start + jnp.arange(part.stop - part.start)) % 2 == 0
+            totalOdd = totalOdd + moved[parity].sum(axis=0)
+            totalEvn = totalEvn + moved[~parity].sum(axis=0)
+
+    def _finish(accum, count):
+        image = jnp.fft.irfft2(accum, s=(out.ny, out.nx))
+        # A Fourier crop keeps the DC coefficient and inverse-transforms it on
+        # the smaller grid, so the picture comes back with its mean scaled by
+        # the area ratio of the two grids - a crop is not a decimation, and the
+        # unnormalised inverse of the reference does not fix it either. Both
+        # scalings are on the right side of this: 'mc3' is what the reference
+        # writes (the sum, times the same area ratio, negatives clamped), 'mean'
+        # the honest average frame.
+        area = (out.ny * out.nx) / float(raw.ny * raw.nx)
+        image = image * area
+
+        if scaling == 'mean':
+            return image / count
+        if scaling != 'mc3':
+            raise ValueError('unknown scaling "%s", use "mc3" or "mean"'
+                             % scaling)
+
+        return jnp.maximum(image, 0.0)
+
+    n = outFft.shape[0]
+
+    if split:
+        nOdd = (n + 1) // 2
+        return (_finish(total, n), _finish(totalOdd, nOdd),
+                _finish(totalEvn, n - nOdd))
+
+    return _finish(total, n)
 
 
 # --------------------------------------------------------------- patch stage
@@ -1043,7 +1162,8 @@ def patchSum(frames: jnp.ndarray,
              outPlane: Plane,
              rawShape: Sequence[int],
              bad: Optional[jnp.ndarray] = None,
-             scaling: str = 'mc3') -> jnp.ndarray:
+             scaling: str = 'mc3',
+             split: bool = False):
     """ The corrected micrograph, from a stack already straightened globally.
 
     The shift field is built per pixel as the weighted mean of the patch shifts,
@@ -1064,6 +1184,9 @@ def patchSum(frames: jnp.ndarray,
     that is already band limited to slightly wider than the output. The band the
     answer carries is the same; the aliasing the nearest-neighbour step generates
     outside it is not.
+
+    `split` adds the sums of the odd and the even frames to the sum of all of
+    them, as in `alignedSum`: one alignment, three sums.
     """
     plane = grid.plane
     out = Plane.fromShape(outPlane)
@@ -1082,17 +1205,39 @@ def patchSum(frames: jnp.ndarray,
                      [:, 1][:, None, None]) / plane.ny) ** 2)
     w0 = jnp.where(r <= PATCH_CUT, jnp.exp(-PATCH_BLEND * r), 0.0)
     total = jnp.zeros(out.cmp, dtype=jnp.complex64)
+    totalOdd = totalEvn = None
+
+    if split:
+        totalOdd = jnp.zeros(out.cmp, dtype=jnp.complex64)
+        totalEvn = jnp.zeros(out.cmp, dtype=jnp.complex64)
 
     for f in range(frames.shape[0]):
-        total = total + _patchFrameSum(frames[f], shifts[f], keep[f], w0, xx, yy,
-                                       plane, out)
+        part = _patchFrameSum(frames[f], shifts[f], keep[f], w0, xx, yy,
+                              plane, out)
+        total = total + part
 
-    image = jnp.fft.irfft2(total, s=(out.ny, out.nx))
+        if split and f % 2 == 0:
+            totalOdd = totalOdd + part
+        elif split:
+            totalEvn = totalEvn + part
 
-    if scaling == 'mean':
-        return image / frames.shape[0]
-    if scaling != 'mc3':
-        raise ValueError('unknown scaling "%s", use "mc3" or "mean"' % scaling)
-    area = (out.ny * out.nx) / float(raw.ny * raw.nx)
+    def _finish(accum, count):
+        image = jnp.fft.irfft2(accum, s=(out.ny, out.nx))
 
-    return jnp.maximum(image * area, 0.0)
+        if scaling == 'mean':
+            return image / count
+        if scaling != 'mc3':
+            raise ValueError('unknown scaling "%s", use "mc3" or "mean"'
+                             % scaling)
+        area = (out.ny * out.nx) / float(raw.ny * raw.nx)
+
+        return jnp.maximum(image * area, 0.0)
+
+    n = frames.shape[0]
+
+    if split:
+        nOdd = (n + 1) // 2
+        return (_finish(total, n), _finish(totalOdd, nOdd),
+                _finish(totalEvn, n - nOdd))
+
+    return _finish(total, n)

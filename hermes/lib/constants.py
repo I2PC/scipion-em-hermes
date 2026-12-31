@@ -178,6 +178,10 @@ MC_DIR = 'motion'
 MC_FILE_PATTERN = 'movie_%06d.json'
 #: the aligned micrograph the binary writes for one movie
 MC_MIC_SUFFIX = '_aligned_mic.mrc'
+#: the sums of the odd and the even frames, when the split is asked for: the
+#: frames are aligned once, all together, and only the summing splits
+MC_MIC_SUFFIX_ODD = '_aligned_mic_ODD.mrc'
+MC_MIC_SUFFIX_EVN = '_aligned_mic_EVN.mrc'
 #: the plot of the global shift trajectory the binary writes for one movie
 MC_PLOT_SUFFIX = '_global_shifts.png'
 #: movies handed to the binary in one call: they share one process, one JAX

@@ -244,9 +244,36 @@
   the B factor and phase-only stay advanced but now say plainly what they do.
 * The local (patch) correction is kept on the output movie, so the exact warp
   can be reproduced downstream: the residual shift of every patch of every frame
-  (xcf px) and the grid to read it, as two columns of the alignment beside
-  _xshifts (_patchShifts, _patchGrid). The bad-patch flags and the blend are not
-  stored - both are a deterministic function of those shifts and that grid.
+  (xcf px), the centres those shifts were measured at (where the displacement
+  must be applied), and the grid to read them, as three columns of the alignment
+  beside _xshifts (_patchShifts, _patchCenters, _patchGrid). The centres are
+  stored and not re-derived because landing them needs the overlap and the
+  border clamping rule. The bad-patch flags and the blend are not stored - both
+  are a deterministic function of those shifts and that grid.
+* Split into odd and even frames (splitEvenOdd): the frames are aligned ONCE and
+  summed twice, by the parity of the frame index, which is exactly what
+  MotionCor3 does with -SumOddEven - one alignment, three micrographs (the
+  ordinary sum plus _ODD and _EVN, attached to the output micrograph as two more
+  images). The two sums reconstruct the full one, which the unit test checks.
+* Dose weighting of the sum (doApplyDoseFilter, on by default): the Grant and
+  Henderson per-frame Fourier weight exp(-0.5 D/fCritDose), with the critical
+  dose curve and kV scaling of MotionCor3, normalised per frequency so the
+  weighted sum keeps the noise of one unweighted frame and leaving DC
+  untouched, as the reference does. The dose per frame and the voltage come from
+  the acquisition of the input set; the alignment itself always runs on the
+  unweighted frames, and a weight is an amplitude and a shift a phase, so the
+  two commute and the weighting happens at the sum. Without dose or voltage in
+  the set the filter is silently off - the reference needs -FmDose and -kV too.
+* Patch overlap is real here. MotionCor3 parses a third -Patch value, clamps it
+  and prints it, but never reads it in any arithmetic - the option never shipped.
+  In hermes an overlap of N% grows each patch around its centre so it covers
+  N% more than the tiling step, the centres keep their cell middles wherever the
+  bigger patch fits, and 0 reproduces the plain grid exactly.
+* Magnification correction (doMagCor): the anisotropic resample of the FINAL
+  sums that MotionCor3's -Mag does - about the image centre, at the angle of the
+  major axis, never of the frames or the shifts - with the output pixel size
+  divided by the larger scale factor, as its header says. Equal scales (the
+  default) leave it a no-op.
 * The output micrograph is half precision by default (an advanced choice,
   float16/float32): a micrograph summed from tens of frames does not want the
   three extra digits of a float32, and half the output is half the directory.

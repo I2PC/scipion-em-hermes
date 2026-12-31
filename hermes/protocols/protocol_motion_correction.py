@@ -479,7 +479,7 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                '--patch %d %d --patch-overlap %d --iterations %d ' \
                '--b-factor %g --eer-frames %d --workers %d ' \
                '--memory-budget-mb %d --mic-dtype %s --stage %d ' \
-               '--gain "%s" --gain-rot %d --gain-flip %d %s%s' \
+               '--gain "%s" --gain-rot %d --gain-flip %d %s' \
                % (script, os.path.abspath(manifestFn),
                   os.path.abspath(self._getMcPath()), READER_VITRIO,
                   self.binFactor.get(), self.tolerance.get(),
@@ -801,13 +801,18 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
             yshifts=(shifts[:, 1] - first[1]).tolist())
 
         # The local (patch) correction, kept so the exact same warp can be
-        # reproduced downstream. It travels as two columns of the alignment,
+        # reproduced downstream. It travels as three columns of the alignment,
         # beside _xshifts: _patchShifts is the residual shift of every patch of
-        # every frame (xcf px, flattened frame-major as nFrames*nPatches*2) and
+        # every frame (xcf px, flattened frame-major as nFrames*nPatches*2),
+        # _patchCenters is where those shifts were measured - the centre of
+        # every patch (xcf px, flattened as nPatches*2, the same patch order as
+        # the shifts), the points the displacement field is built on - and
         # _patchGrid is [patchX, patchY, patX, patY, planeNx, planeNy, nFrames,
-        # nPatches], enough to reshape and interpret it. A new CsvList reads
-        # back as strings (the flat hydrator has no pType for it), so a consumer
-        # casts to float; the write side is exact.
+        # nPatches], enough to reshape and interpret them. The centres are
+        # stored rather than re-derived because landing them needs the overlap
+        # and the border clamping rule. A new CsvList reads back as strings
+        # (the flat hydrator has no pType for it), so a consumer casts to
+        # float; the write side is exact.
         patchShifts = result.get('patchShifts')
 
         if patchShifts:
@@ -815,6 +820,8 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
             alignment._patchShifts.set(patchShifts)
             alignment._patchGrid = CsvList(pType=int)
             alignment._patchGrid.set(result['patchGrid'])
+            alignment._patchCenters = CsvList(pType=int)
+            alignment._patchCenters.set(result['patchCenters'])
 
         movie.setAlignment(alignment)
 
@@ -824,11 +831,11 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         """ The aligned, summed movie as a micrograph of the run.
 
         The two numbers that say whether the movie was worth aligning - its
-        drift and its unmodelled motion - go in the label and the comment,
-        the two standard free fields every object has and the flat database
-        of the project stores and shows for every row: two columns of the
-        set's table, without a new object class, which the flat mapper would
-        not resolve.
+        drift and its unmodelled motion - go on the micrograph as attributes,
+        so they reach the set's table as two columns, the way the dose analysis
+        carries its measurements. When the split was asked for, the sums of the
+        odd and the even frames ride along as two more images, beside the
+        plot.
         """
         micFn = os.path.join(self._getMcPath(), result['micrograph'])
         mic = Micrograph()
@@ -839,9 +846,8 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         mic.setFileName(micFn)
         mic.setSamplingRate(float(result['micSamplingRate']))
         # The two numbers that say whether the movie was worth aligning, as
-        # attributes so they reach the set's table as columns - the way the
-        # dose analysis carries its measurements. A label or a comment is not
-        # a column and does not show.
+        # attributes so they reach the set's table as columns. A label or a
+        # comment is not a column and does not show.
         setAttribute(mic, ATTR_MC_DRIFT, float(result.get('driftRms', 0.0)))
         setAttribute(mic, ATTR_MC_UNMODELLED,
                      float(result.get('spikeRms', 0.0)))
@@ -849,6 +855,12 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
             location=os.path.join(self._getMcPath(),
                                   removeBaseExt(os.path.basename(
                                       result['filename'])) + MC_PLOT_SUFFIX))
+        # The odd and even sums, when the split was asked for: two more
+        # micrographs of the one alignment, attached the way the plot is.
+        for key, attr in (('micrographOdd', 'odd'), ('micrographEvn', 'even')):
+            if result.get(key):
+                setattr(mic, attr, Image(
+                    location=os.path.join(self._getMcPath(), result[key])))
 
         return mic
 
