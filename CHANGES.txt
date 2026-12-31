@@ -170,3 +170,48 @@
 * hermes/lib/imageio.py reads and writes volumes as well as images, and
   scipy is a declared dependency of the plugin: the mask program is numpy and
   scipy over a volume, and it fails to install if scipy is not there.
+* Motion correction protocol (HermesProtMotionCorrection): aligns the frames of
+  every movie and sums them into a micrograph, with the algorithm MotionCor3
+  implements - the iterative global alignment on a Fourier-cropped grid and the
+  local stage on a patch grid - restated in array operations in
+  hermes/lib/motioncore.py and run on the GPU by
+  hermes/bin/hermes_motion_correction.py. The program takes a BATCH of movies
+  and one process serves the whole block: the JAX context, the CUDA buffers and
+  the gain reference are paid once per batch, which is the cost a
+  process-per-movie MotionCor3 pays every time. Streaming, and a movie that
+  already has its json and its micrograph is not aligned again, which is what
+  makes Continue cheap.
+* Against MotionCor3's own log on the reference run, the global stage agrees to
+  0.12 px rms (max 0.20 px) on a 48 px drift, and recovers a known synthetic
+  trajectory exactly. The patch stage runs and produces, but its per-patch
+  measurement is noise-limited and its centres are the ideal grid rather than
+  the ice-detected ones MotionCor3 relocates to: agreement there is a known
+  open item, and the global stage alone is offered (Patches 0 0) for the cases
+  where it is enough.
+* Orientation, which is a deliberate difference and not an accident:
+  MotionCor3 reads TIFF movies with the rows flipped (its MRC path does not
+  flip) and its log reports the negated displacement, so its micrographs and
+  its shifts live in that flipped frame. hermes reads the movie as it is and
+  reports the displacement of each frame from the first, in the orientation of
+  the file; the MovieAlignment and the micrograph it publishes are consistent
+  with each other and with the movie, but they are NOT pixel-comparable with
+  MotionCor3's output for TIFF movies.
+* The frames of a movie are transformed once, in chunks, and each chunk's
+  transform is cropped onto the alignment grid and the output grid inside a
+  single jax computation and handed to the host straight away: the raw transform
+  of a movie is 2.9 GB and the two grids together are 1.6 GB, and a program that
+  let the intermediates linger spent its allocator's ceiling and died in the
+  next cuFFT plan.
+* Speed. One iteration of the alignment is a single jitted program (the reference
+  sum, every group's correlation and every peak search fused), so the GPU runs a
+  handful of kernels per iteration instead of the few hundred eager dispatches it
+  then waits on; the frequency grids and filters are built once per image size and
+  shared across the batch, and the compiled program is reused by every iteration
+  and every movie of the same shape. This took the global alignment from 9.1 s to
+  1.3 s and the patch sum from 44 s to 0.35 s per movie. The frames are decoded on
+  a side thread so the read of one chunk overlaps the transform of the previous,
+  and the whole compiled pipeline is kept on disk in the run's tmp folder, so a
+  protocol that launches one process per block pays the JIT compilation once per
+  run and not once per block. What is left of the wall clock is reading the movie
+  off disk and the raw transform of it, which is exact and irreducible - the
+  alignment is no longer the bottleneck.

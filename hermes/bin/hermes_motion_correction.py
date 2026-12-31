@@ -1,0 +1,546 @@
+#!/usr/bin/env python
+# ******************************************************************************
+# *
+# * Authors:     Carlos Oscar Sorzano (coss@cnb.csic.es)
+# *
+# * GNU General Public License v3 (GPLv3)
+# *
+# *  All comments concerning this program package may be sent to the
+# *  e-mail address 'scipion@cnb.csic.es'
+# *
+# ******************************************************************************
+""" hermes binary: align and sum a BATCH of movies.
+
+ Launched by the protocol with runJob, never imported:
+
+     python hermes_motion_correction.py --manifest movies.json --output-dir mc/
+                                        --device gpu --gpus 0
+
+ The protocol writes a manifest describing the movies of the block, this script
+ aligns and sums them one at a time and leaves, in --output-dir, one aligned
+ micrograph and one small json per movie. That pair is the contract between the
+ two halves: the protocol never reads a pixel, and a movie that already has its
+ json and its micrograph is not aligned again, which is what makes Continue
+ cheap.
+
+ One process for the whole block on purpose: the JAX context, the CUDA buffers
+ and the gain reference are paid once and reused across the block, which is the
+ cost a process-per-movie MotionCor3 pays every time. The block is aligned one
+ movie at a time because the GPU memory is the per-movie limit, not the batch
+ size.
+
+ The shifts are reported as the frames were measured: the displacement of every
+ frame from the central one, in unbinned px and in the orientation the file was
+ read in. How those become the shifts a downstream program applies is the
+ protocol's decision, not the measurement's.
+"""
+import argparse
+import json
+import os
+import sys
+import traceback
+
+# Running from a devel checkout without the package installed.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+try:
+    import hermes  # noqa: F401
+except ImportError:  # pragma: no cover - depends on the installation
+    sys.path.insert(0, os.path.dirname(os.path.dirname(_HERE)))
+
+from hermes.lib.constants import (DEFAULT_EER_FRAMES,
+                                  DEFAULT_MC_GROUP, DEFAULT_MC_GROUP_LOCAL,
+                                  DEFAULT_MC_ITERATIONS, DEFAULT_MC_PATCHES,
+                                  DEFAULT_MC_TOLERANCE, DEFAULT_MEMORY_BUDGET_MB,
+                                  DEFAULT_WORKERS, MC_DIR, MC_FILE_PATTERN,
+                                  MC_MIC_SUFFIX, MC_PLOT_SUFFIX, READERS,
+                                  READER_VITRIO)
+from hermes.lib.readers import createReader, isEer
+
+#: the B factor the patch stage starts at, overridable on the command line
+B_FACTOR_PATCH = 100.0
+
+
+def parseArgs(argv=None):
+    parser = argparse.ArgumentParser(
+        prog='hermes_motion_correction',
+        description='Align and sum a batch of movies on the GPU.')
+    parser.add_argument('--manifest', required=True,
+                        help='json file describing the movies of the block: a '
+                             'list of {"id", "filename", "samplingRate", '
+                             '"nFrames"}.')
+    parser.add_argument('--output-dir', required=True,
+                        help='directory where one micrograph and one json per '
+                             'movie are written.')
+    # the device, decided before jax is imported (see main)
+    parser.add_argument('--device', choices=['auto', 'gpu', 'cpu'],
+                        default='auto',
+                        help='compute device (default: %(default)s).')
+    parser.add_argument('--gpus', nargs='*', default=[],
+                        help='the GPU ids pyworkflow handed to the step '
+                             'through the %%(GPU)s placeholder.')
+    parser.add_argument('--jax-cache', default='',
+                        help='directory where the compiled GPU programs are '
+                             'kept between runs, so a batch does not pay the '
+                             'JIT compilation again (default: ~/.cache/hermes).')
+    # the reference the frames are corrected by
+    parser.add_argument('--gain', default='',
+                        help='the gain reference to divide every frame by '
+                             '(an MRC path); empty divides by nothing.)')
+    parser.add_argument('--gain-rot', type=int, default=0,
+                        help='rotations of 90 degrees the gain is turned '
+                             'before it is used (0-3).')
+    parser.add_argument('--gain-flip', type=int, default=0,
+                        help='flip of the gain before it is used (0 none, '
+                             '1 left-right, 2 up-down).')
+    # the alignment
+    parser.add_argument('--bin-factor', type=float, default=2.0,
+                        help='the output micrograph is the movie binned by '
+                             'this (default: %(default)s).')
+    parser.add_argument('--tol', type=float, default=DEFAULT_MC_TOLERANCE,
+                        help='convergence tolerance, in unbinned px '
+                             '(default: %(default)s).')
+    parser.add_argument('--group', type=int, default=DEFAULT_MC_GROUP,
+                        help='frames per group of the global stage (default: '
+                             '%(default)s).')
+    parser.add_argument('--group-local', type=int,
+                        default=DEFAULT_MC_GROUP_LOCAL,
+                        help='frames per group of the patch stage (default: '
+                             '%(default)s).')
+    parser.add_argument('--patch', nargs=2, type=int,
+                        default=list(DEFAULT_MC_PATCHES), metavar=('X', 'Y'),
+                        help='the patch grid of the local stage; "0 0" runs '
+                             'the full-frame alignment only (default: '
+                             '%(default)s).')
+    parser.add_argument('--iterations', type=int, default=DEFAULT_MC_ITERATIONS,
+                        help='maximum alignment iterations (default: '
+                             '%(default)s).')
+    parser.add_argument('--b-factor', type=float, default=500.0,
+                        help='the B factor the correlation filter starts at '
+                             'in the global stage (default: %(default)s).')
+    parser.add_argument('--b-factor-patch', type=float,
+                        default=B_FACTOR_PATCH,
+                        help='the B factor the patch stage starts at '
+                             '(default: %(default)s).')
+    parser.add_argument('--phase-only', action='store_true',
+                        help='correlate the phases of the sums, not the '
+                             'amplitudes.')
+    # the frames
+    parser.add_argument('--reader', choices=READERS, default=READER_VITRIO,
+                        help='image IO back-end (default: %(default)s).')
+    parser.add_argument('--eer-frames', type=int, default=DEFAULT_EER_FRAMES,
+                        help='subframes of an EER movie grouped into one '
+                             'fraction (default: %(default)s).')
+    parser.add_argument('--workers', type=int, default=DEFAULT_WORKERS,
+                        help='IO threads of the batched reader '
+                             '(default: %(default)s).')
+    parser.add_argument('--memory-budget-mb', type=int,
+                        default=DEFAULT_MEMORY_BUDGET_MB,
+                        help='pixels kept in flight by the batched reader '
+                             '(default: %(default)s MB).')
+    parser.add_argument('--overwrite', action='store_true',
+                        help='align again the movies that already have a '
+                             'result.')
+    parser.add_argument('--verbose', '-v', action='count', default=0,
+                        help='report the alignment of every movie of the '
+                             'block.')
+
+    return parser.parse_args(argv)
+
+
+def parseGpuIds(values):
+    """ The ids pyworkflow left on the command line, numbers only. """
+    ids, ignored = [], []
+
+    for value in values or []:
+        try:
+            ids.append(int(value))
+        except (TypeError, ValueError):
+            ignored.append(str(value))
+
+    if ignored:
+        print('hermes: ignoring non-numeric GPU id(s): %s' % ', '.join(ignored),
+              file=sys.stderr)
+
+    return ids
+
+
+def readManifest(path):
+    """ Manifest entries, sorted by id so the results do not depend on the
+    order the protocol happened to write them in.
+    """
+    with open(path) as f:
+        entries = json.load(f)
+
+    if isinstance(entries, dict):  # tolerate {"movies": [...]}
+        entries = entries.get('movies', [])
+
+    if not isinstance(entries, list):
+        raise ValueError('The manifest must be a list of movie descriptions.')
+
+    for entry in entries:
+        for key in ('id', 'filename', 'samplingRate'):
+            if key not in entry:
+                raise ValueError('Manifest entry without "%s": %s'
+                                 % (key, entry))
+
+    return sorted(entries, key=lambda e: int(e['id']))
+
+
+def resultPath(outputDir, movieId):
+    return os.path.join(outputDir, MC_FILE_PATTERN % int(movieId))
+
+
+def micPath(outputDir, filename):
+    return os.path.join(outputDir, os.path.basename(filename).rsplit('.', 1)[0]
+                        + MC_MIC_SUFFIX)
+
+
+def writeResult(outputDir, movieId, result):
+    """ One json per movie, written atomically.
+
+    A half-written file would be trusted by a later Continue, so the content is
+    fully on disk before the final name exists.
+    """
+    fn = resultPath(outputDir, movieId)
+    tmpFn = fn + '.tmp'
+
+    with open(tmpFn, 'w') as f:
+        json.dump(result, f, indent=1, sort_keys=True)
+
+    os.replace(tmpFn, fn)
+
+    return fn
+
+
+def loadGain(path):
+    """ The gain reference, read once for the whole block, or None. """
+    if not path:
+        return None
+
+    import mrcfile
+    import numpy as np
+
+    with mrcfile.open(path) as mrc:
+        return np.asarray(mrc.data, dtype=np.float32)
+
+
+def writeMrc(path, image, pixelSize):
+    import mrcfile
+    import numpy as np
+
+    with mrcfile.new(path, overwrite=True) as mrc:
+        mrc.set_data(np.asarray(image).astype(np.float32))
+        mrc.voxel_size = (pixelSize, pixelSize, 1.0)
+
+
+def writePlot(path, shifts, pixelSize):
+    """ The shift trajectory: the one picture that says what the alignment did.
+    """
+    try:
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return  # a missing plotter is not a reason to fail an alignment
+
+    import numpy as np
+    shifts = np.asarray(shifts)
+    angstrom = pixelSize * 10.0
+    fig, ax = plt.subplots(figsize=(5, 4))
+    ax.plot(shifts[:, 0] * angstrom, shifts[:, 1] * angstrom,
+            marker='.', markersize=2, linewidth=0.7)
+    ax.set_xlabel('x (A)')
+    ax.set_ylabel('y (A)')
+    ax.set_title('global shift trajectory')
+    ax.set_aspect('equal', adjustable='box')
+    fig.tight_layout()
+    fig.savefig(path, dpi=100)
+    plt.close(fig)
+
+
+def _prefetchBatches(reader, path, frames, gain=None, depth=2):
+    """ Decode, gain-correct and stack the movie on a side thread.
+
+    The reader hands back a chunk only once its worker pool has decoded it, so
+    pulling it on the main thread leaves the GPU idle while the next chunk is
+    decoded - the decode and the transform run end to end, not together. This
+    runs the pull, and the numpy conversion, gain division and stack that go
+    with it (all CPU work that releases the GIL), on a background thread and
+    passes finished batches through a small queue, so the GPU transform of one
+    chunk overlaps the decode of the next. The queue is bounded, so the pipeline
+    never holds more than `depth` chunks of the movie in flight.
+
+    The gain is divided here rather than on the device on purpose: it is a whole
+    chunk elementwise op, and doing it on the producer hides it under the GPU
+    for free, whereas a device copy of the corrected chunk is another ~100 MB on
+    a card that is already carrying the raw transform of the chunk being aligned.
+    """
+    import queue
+    import threading
+
+    import numpy as np
+
+    q = queue.Queue(maxsize=depth)
+    stop = threading.Event()
+
+    def produce():
+        try:
+            for _frames, buffer in reader.iterFrames(path, frames):
+                if stop.is_set():
+                    return
+                batch = np.stack([frame / gain if gain is not None else frame
+                                  for frame in
+                                  (np.asarray(f, dtype=np.float32) for f in buffer)])
+                # put with a timeout, not forever: if the consumer has gone away
+                # (it raised, the movie was interrupted) the producer must be
+                # able to notice and leave, or it would sit on a full queue
+                # driving the shared reader while the next movie started its own.
+                while not stop.is_set():
+                    try:
+                        q.put(batch, timeout=0.1)
+                        break
+                    except queue.Full:
+                        pass
+        except BaseException as exc:  # re-raised on the main thread
+            try:
+                q.put(exc, timeout=1.0)
+            except queue.Full:
+                pass
+            return
+        while not stop.is_set():
+            try:
+                q.put(None, timeout=0.1)
+                break
+            except queue.Full:
+                pass
+
+    thread = threading.Thread(target=produce, daemon=True)
+    thread.start()
+    try:
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    finally:
+        # On a normal finish the producer is already done; on an early exit tell
+        # it to stop and drain whatever it left, so the reader is free for the
+        # next movie and no second producer ever shares it.
+        stop.set()
+        while not q.empty():
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+        thread.join(timeout=5.0)
+
+
+def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir):
+    """ The aligned micrograph and the measurement of one movie.
+
+    Returns (micrographName, resultDict) where resultDict holds the shifts and
+    the numbers the protocol needs to build its outputs.
+    """
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    from hermes.lib import motioncore as mc
+
+    global B_FACTOR_PATCH
+    mc.B_FACTOR_PATCH = B_FACTOR_PATCH
+
+    path = entry['filename']
+    shape = reader.imageShape(path)
+    nFrames = reader.numberOfFrames(path)
+
+    if isEer(path):
+        nFrames = min(nFrames, reader.eerFrames)
+
+    frames = list(range(1, nFrames + 1))
+    xcf = mc.Plane.xcf(shape)
+    out = mc.Plane.binned(shape, params.binFactor)
+
+    # The full transform of a frame is held only until it has fed both crops, and
+    # the crops themselves go straight to the host, so the GPU never holds more
+    # of the movie than the chunk being transformed and, at the end, the two
+    # grids the alignment works on.
+    xcfParts, outParts = [], []
+
+    gainT = gain
+
+    if gain is not None:
+        if gainRot:
+            gainT = np.rot90(gain, gainRot)
+        if gainFlip == 1:
+            gainT = np.fliplr(gain)
+        elif gainFlip == 2:
+            gainT = np.flipud(gain)
+
+    # The decode, the gain and the stack happen on a side thread (see
+    # _prefetchBatches) so they overlap the GPU transform instead of queueing in
+    # front of it; the batches arrive already corrected and ready to upload.
+    for batch in _prefetchBatches(reader, path, frames, gainT):
+        xcfPart, outPart = mc.fftAndCrop(batch, xcf, out)
+        xcfParts.append(np.asarray(xcfPart))
+        outParts.append(np.asarray(outPart))
+
+    xcfFft = jnp.asarray(np.concatenate(xcfParts))
+    # The output crop stays on the host until the very end: the alignment and the
+    # patch stage never touch it, and on a 6 GB card its 700 MB is exactly the
+    # room the patch stage needs. It is uploaded only by the path that sums it.
+    outHost = np.concatenate(outParts)
+    # The concatenation is what the alignment wants; the chunks it is made of
+    # are twice the memory it is, and holding them through the alignment is
+    # what overflows a 6 GB card.
+    xcfParts, outParts = None, None
+
+    result = mc.alignMovie(xcfFft, shape, params)
+    jax.block_until_ready(result['shifts'])
+
+    if params.hasPatches:
+        framesReal = mc.realStack(xcfFft, xcf, result['xcfShifts'])
+        # the patch stage works on the straightened real stack; the transform it
+        # came from is another 900 MB it does not need to carry
+        xcfFft = None
+        outHost = None
+        grid = mc.PatchGrid.of(xcf, params.patches)
+        patch = mc.relativePatchShifts(
+            mc.patchShifts(framesReal, grid, params, result['binXcf']))
+        bad = mc.badPatches(patch, grid)
+        image = mc.patchSum(framesReal, patch, grid, out, shape, bad)
+    else:
+        image = mc.alignedSum(jnp.asarray(outHost), result['shifts'], out, shape)
+
+    jax.block_until_ready(image)
+
+    root = os.path.basename(path).rsplit('.', 1)[0]
+    writeMrc(os.path.join(outDir, root + MC_MIC_SUFFIX), image,
+             params.pixelSize * params.binFactor)
+    writePlot(os.path.join(outDir, root + MC_PLOT_SUFFIX),
+              np.asarray(result['shifts']), params.pixelSize * params.binFactor)
+
+    return os.path.basename(root + MC_MIC_SUFFIX), {
+        'nFrames': nFrames,
+        'shifts': np.asarray(result['shifts']).tolist(),
+        'ref': int(result.get('ref') or 0),
+        'iterations': int(result['iterations']),
+        'outShape': [int(out.ny), int(out.nx)],
+        'error': None}
+
+
+def buildReader(args, cache=None):
+    """ The reader asked for on the command line. """
+    kwargs = {'eerFrames': args.eer_frames,
+              'workers': args.workers,
+              'cache': cache,
+              'memoryBudgetMb': args.memory_budget_mb}
+
+    try:
+        return createReader(args.reader, **kwargs)
+    except ImportError as e:
+        raise SystemExit(
+            'hermes: the %s reader cannot be imported (%s). Reinstall the '
+            'plugin, or pass --reader imagehandler to read without it.'
+            % (args.reader, e))
+
+
+def main(argv=None):
+    args = parseArgs(argv)
+    entries = readManifest(args.manifest)
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    todo, skipped = [], 0
+
+    for entry in entries:
+        done = os.path.exists(resultPath(args.output_dir, entry['id'])) and \
+            os.path.exists(micPath(args.output_dir, entry['filename']))
+
+        if not args.overwrite and done:
+            skipped += 1
+        else:
+            todo.append(entry)
+
+    if not todo:
+        print('hermes: %d movie(s) already aligned, nothing to do.' % skipped)
+
+        return 0
+
+    # The compiled GPU programs are kept on disk between runs. The protocol
+    # launches one process per block, and each process would otherwise pay the
+    # JIT compilation of the whole pipeline again; the cache is keyed by the
+    # compiled program's signature, so a later process with the same movie shape
+    # loads the executable instead of building it. It must be set before jax is
+    # imported, which is why it sits here and not in the argument parsing.
+    cacheDir = args.jax_cache or os.path.join(os.path.expanduser('~'), '.cache',
+                                              'hermes', 'motioncorr')
+    try:
+        os.makedirs(cacheDir, exist_ok=True)
+        os.environ['JAX_COMPILATION_CACHE_DIR'] = cacheDir
+    except OSError:
+        pass  # a cache is a convenience; a read-only home must not stop a run
+
+    # The device is decided before jax is imported, because that is the only
+    # time the selection can reach the CUDA context.
+    from hermes.lib import gaincore as gc
+    gc.selectBackend(args.device, parseGpuIds(args.gpus))
+
+    # The B factor the patch stage uses, set before alignMovie imports the core.
+    global B_FACTOR_PATCH
+    B_FACTOR_PATCH = args.b_factor_patch
+
+    from hermes.lib import motioncore as mc
+    params = mc.MotionParams(
+        pixelSize=float(entries[0]['samplingRate']),
+        binFactor=args.bin_factor, tolerance=args.tol, group=args.group,
+        groupLocal=args.group_local, patches=tuple(args.patch),
+        iterations=args.iterations, bFactor=args.b_factor,
+        phaseOnly=args.phase_only)
+
+    reader = buildReader(args, cache=len(todo))
+    gain = loadGain(args.gain)
+    aligned = 0
+
+    for entry in todo:
+        base = {'id': int(entry['id']),
+                'filename': entry['filename'],
+                'samplingRate': float(entry['samplingRate']),
+                'binFactor': args.bin_factor,
+                'micSamplingRate': float(entry['samplingRate']) * args.bin_factor,
+                'nFrames': 0, 'shifts': None, 'ref': None, 'iterations': None,
+                'outShape': None, 'micrograph': None,
+                'error': None, 'reader': reader.name}
+
+        try:
+            micName, result = alignMovie(entry, reader, gain, args.gain_rot,
+                                         args.gain_flip, params,
+                                         args.output_dir)
+            base.update(result)
+            base['micrograph'] = micName
+            aligned += 1
+
+            if args.verbose:
+                print('movie_%06d aligned in %d iteration(s), %d frame(s)'
+                      % (int(entry['id']), result['iterations'],
+                         result['nFrames']))
+        except Exception as e:
+            base['error'] = '%s: %s' % (type(e).__name__, e)
+            print('hermes: movie %s could not be aligned -> %s'
+                  % (entry['id'], e), file=sys.stderr)
+
+            if args.verbose:
+                traceback.print_exc()
+
+        writeResult(args.output_dir, entry['id'], base)
+
+    print('hermes: aligned %d movie(s), %d failed, %d already done, '
+          'device=%s.' % (aligned, len(todo) - aligned, skipped,
+                          args.device))
+
+    return 0 if aligned else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

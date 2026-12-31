@@ -160,6 +160,33 @@ ATTR_LOCAL_AVERAGE = '_LOCAL_AVERAGE'
 #: the plot of the extraction
 EXTRACT_PLOT = 'extraction_plot.png'
 
+# ---------------------------------------------------------------------------
+# Motion correction (a batch of movies, aligned and summed to micrographs)
+# ---------------------------------------------------------------------------
+#: extra subdirectory of the run that holds the per-movie results
+MC_DIR = 'motion'
+#: one json per movie, the contract between the protocol and the binary
+MC_FILE_PATTERN = 'movie_%06d.json'
+#: the aligned micrograph the binary writes for one movie
+MC_MIC_SUFFIX = '_aligned_mic.mrc'
+#: the plot of the global shift trajectory the binary writes for one movie
+MC_PLOT_SUFFIX = '_global_shifts.png'
+#: movies handed to the binary in one call: they share one process, one JAX
+#: context and one gain reference, and are aligned one at a time (the GPU
+#: memory is the per-movie limit, not the batch size)
+DEFAULT_MC_BATCH_SIZE = 4
+#: the convergence tolerance, in unbinned px, a parity target for the
+#: MotionCor3 it is measured against
+DEFAULT_MC_TOLERANCE = 0.2
+#: frames per group of the global stage (1: every frame against the rest)
+DEFAULT_MC_GROUP = 1
+#: frames per group of the patch stage
+DEFAULT_MC_GROUP_LOCAL = 4
+#: the patch grid; (0, 0) means full-frame alignment only
+DEFAULT_MC_PATCHES = (5, 5)
+#: alignment iterations of the global stage
+DEFAULT_MC_ITERATIONS = 15
+
 
 def doseResultPath(*paths):
     """ Path of the per-movie json result. The protocol passes its extra dir,

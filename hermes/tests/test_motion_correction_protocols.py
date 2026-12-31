@@ -1,0 +1,181 @@
+# ******************************************************************************
+# *
+# * Authors:     Carlos Oscar Sorzano (coss@cnb.csic.es)
+# *
+# * GNU General Public License v3 (GPLv3)
+# *
+# *  All comments concerning this program package may be sent to the
+# *  e-mail address 'scipion@cnb.csic.es'
+# *
+# ******************************************************************************
+""" Protocol test of the motion correction, run inside Scipion.
+
+    PATH=/home/coss/miniconda3/envs/scipion4Web/bin:$PATH \
+    SCIPION_HOME=/home/coss/scipionweb/scipion_home \
+    PYTHONPATH=/home/coss/scipion-src/pyworkflow:/home/coss/scipion-src/pwem:. \
+    python -m unittest hermes.tests.test_motion_correction_protocols
+
+The movies are synthetic speckle shifted by a known trajectory, so the
+alignment the protocol publishes can be checked against the truth: the shifts
+it stores are the displacement of each frame from the first, and that is what
+was applied to the frames. The micrographs must exist, on the binned grid,
+with the binned sampling rate.
+"""
+import os
+import shutil
+import tempfile
+import unittest
+
+import numpy as np
+
+try:
+    import pyworkflow as pw
+    from pyworkflow.tests import BaseTest, setupTestProject
+    from pwem.protocols import ProtImportMovies
+except ImportError:  # pragma: no cover - outside a Scipion installation
+    raise unittest.SkipTest('the protocol tests need a Scipion installation')
+
+if pw.Config.getDomain() is None:
+    pw.Config.setDomain('pwem')
+
+from ..protocols import HermesProtMotionCorrection
+
+N_FRAMES = 10
+DIM = 512
+PIXEL_SIZE = 1.2
+BIN_FACTOR = 2.0
+#: (movie number, (dx per frame, dy per frame)): every frame of a movie is the
+#: reference speckle displaced by the trajectory of that movie.
+TRAJECTORIES = {1: (0.7, -0.4), 2: (-1.1, 0.3), 3: (0.0, 0.9)}
+
+
+def writeShiftedMovie(path, shifts, samplingRate=1.0, seed=7):
+    """ A speckle movie whose frames are displaced by `shifts` (px).
+
+    The displacement is done in Fourier space, so the truth the test compares
+    against is exact and not an interpolation artefact of the writer.
+    """
+    import mrcfile
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    ref = rng.random((DIM, DIM)).astype(np.float32)
+    ref = np.asarray(ref > 0.5, dtype=np.float32) * rng.random(
+        (DIM, DIM)).astype(np.float32) * 100.0 + 10.0
+
+    freqY = np.fft.fftfreq(DIM)[:, None]
+    freqX = np.fft.rfftfreq(DIM)[None, :]
+    refFft = np.fft.rfft2(ref)
+
+    frames = []
+
+    for dx, dy in shifts:
+        ramp = np.exp(-2j * np.pi * (freqX * dx + freqY * dy))
+        frames.append(np.fft.irfft2(refFft * ramp, s=(DIM, DIM)))
+
+    with mrcfile.new(path, overwrite=True) as mrc:
+        mrc.set_data(np.stack(frames).astype(np.float32))
+        mrc.voxel_size = samplingRate
+
+    return path
+
+
+class TestMotionCorrection(BaseTest):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.movieDir = tempfile.mkdtemp(prefix='hermes_mc_movies_')
+        cls.truth = {}
+
+        for number, (vx, vy) in TRAJECTORIES.items():
+            shifts = [(vx * i, vy * i) for i in range(N_FRAMES)]
+            cls.truth[number] = shifts
+            writeShiftedMovie(
+                os.path.join(cls.movieDir, 'movie_%03d.mrcs' % number),
+                shifts, samplingRate=PIXEL_SIZE, seed=number)
+
+        setupTestProject(cls)
+
+        cls.protImport = cls.newProtocol(
+            ProtImportMovies,
+            filesPath=cls.movieDir,
+            filesPattern='movie_*.mrcs',
+            doseInitial=0.0,
+            dosePerFrame=1.0,
+            samplingRate=PIXEL_SIZE)
+        cls.launchProtocol(cls.protImport)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.movieDir, ignore_errors=True)
+
+    def runCorrection(self, **kwargs):
+        params = {'inputMovies': self.protImport.outputMovies,
+                  'batchSize': 2,
+                  'binFactor': BIN_FACTOR,
+                  'patchX': 0, 'patchY': 0,
+                  'numberOfThreads': 3}
+        params.update(kwargs)
+        prot = self.newProtocol(HermesProtMotionCorrection, **params)
+        self.launchProtocol(prot)
+
+        if prot.isFailed():
+            self.fail('motion correction failed: %s' % prot.getStatusMessage())
+
+        return prot
+
+    def test_recovers_the_trajectories(self):
+        prot = self.runCorrection()
+
+        self.assertEqual(prot.outputMovies.getSize(), len(TRAJECTORIES))
+        self.assertEqual(prot.outputMicrographs.getSize(), len(TRAJECTORIES))
+
+        for movie in prot.outputMovies:
+            truth = self.truth[movie.getObjId()]
+            alignment = movie.getAlignment()
+            self.assertIsNotNone(alignment, 'movie %d carries no alignment'
+                                 % movie.getObjId())
+            first, last = alignment.getRange()
+            self.assertEqual((first, last), (1, N_FRAMES))
+
+            xshifts, yshifts = alignment.getShifts()
+            self.assertEqual(len(xshifts), N_FRAMES)
+
+            dx = np.array(xshifts) - (np.array(truth)[:, 0] - truth[0][0])
+            dy = np.array(yshifts) - (np.array(truth)[:, 1] - truth[0][1])
+            self.assertLess(np.sqrt(np.mean(dx ** 2 + dy ** 2)), 0.5,
+                            'movie %d: rms shift error %.3f px'
+                            % (movie.getObjId(),
+                               np.sqrt(np.mean(dx ** 2 + dy ** 2))))
+
+    def test_micrographs_are_on_the_binned_grid(self):
+        prot = self.runCorrection()
+
+        for mic in prot.outputMicrographs:
+            self.assertTrue(os.path.exists(mic.getFileName()),
+                            'missing %s' % mic.getFileName())
+            self.assertAlmostEqual(mic.getSamplingRate(),
+                                   PIXEL_SIZE * BIN_FACTOR)
+
+            import mrcfile
+            with mrcfile.open(mic.getFileName()) as mrc:
+                ny, nx = mrc.data.shape[-2:]
+
+            self.assertEqual((ny, nx), (int(DIM / BIN_FACTOR),
+                                        int(DIM / BIN_FACTOR)))
+            self.assertTrue(mic.plotGlobal.getFileName()
+                            and os.path.exists(mic.plotGlobal.getFileName()))
+
+    def test_the_patch_stage_also_produces(self):
+        prot = self.runCorrection(patchX=2, patchY=2)
+        self.assertEqual(prot.outputMicrographs.getSize(), len(TRAJECTORIES))
+
+    def test_outputs_close_when_the_input_is_over(self):
+        prot = self.runCorrection()
+        self.assertFalse(prot.outputMovies.isStreamOpen(),
+                         'the outputs must close with the input')
+        self.assertFalse(prot.outputMicrographs.isStreamOpen())
+
+
+if __name__ == '__main__':
+    unittest.main()
