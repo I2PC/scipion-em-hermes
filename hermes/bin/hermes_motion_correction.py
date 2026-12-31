@@ -115,6 +115,11 @@ def parseArgs(argv=None):
                         help='the patch grid of the local stage; "0 0" runs '
                              'the full-frame alignment only (default: '
                              '%(default)s).')
+    parser.add_argument('--patch-overlap', type=int, default=0,
+                        help='percentage by which each patch overlaps its '
+                             'neighbour, per dimension; 0 (the default) is the '
+                             'non-overlapping grid. The centres keep the tiling '
+                             'distance and the patches grow around them.')
     parser.add_argument('--iterations', type=int, default=DEFAULT_MC_ITERATIONS,
                         help='maximum alignment iterations (default: '
                              '%(default)s).')
@@ -128,6 +133,30 @@ def parseArgs(argv=None):
     parser.add_argument('--phase-only', action='store_true',
                         help='correlate the phases of the sums, not the '
                              'amplitudes.')
+    # anisotropic magnification: a resample of the final sum (MotionCor3 -Mag).
+    # Equal scale factors - the default - leave the image untouched.
+    parser.add_argument('--mag-maj', type=float, default=1.0,
+                        help='major scale factor of the magnification '
+                             'correction (default: %(default)s).')
+    parser.add_argument('--mag-min', type=float, default=1.0,
+                        help='minor scale factor of the magnification '
+                             'correction (default: %(default)s).')
+    parser.add_argument('--mag-ang', type=float, default=0.0,
+                        help='the major axis of the magnification correction, '
+                             'in degrees from the horizontal '
+                             '(default: %(default)s).')
+    parser.add_argument('--split-even-odd', action='store_true',
+                        help='besides the sum of all the frames, also write the '
+                             'sums of the odd and the even frames. The frames '
+                             'are aligned once, all together, and only the '
+                             'summing splits (MotionCor3 -SplitSum).')
+    parser.add_argument('--dose-per-frame', type=float, default=0.0,
+                        help='beam dose per frame, in e/A^2; with a voltage '
+                             'and a pixel size this dose-weights the summed '
+                             'micrograph (MotionCor3 -FmDose). 0 turns it off.')
+    parser.add_argument('--kv', type=float, default=0.0,
+                        help='accelerating voltage, in kV, for the dose '
+                             'weighting (MotionCor3 -kV). 0 turns it off.')
     # the frames
     parser.add_argument('--reader', choices=READERS, default=READER_VITRIO,
                         help='image IO back-end (default: %(default)s).')
@@ -582,10 +611,27 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
 
     t0 = begin('write')
     root = os.path.basename(path).rsplit('.', 1)[0]
-    writeMrc(os.path.join(outDir, root + MC_MIC_SUFFIX), image,
-             params.pixelSize * params.binFactor, micDtype)
+    pixOut = params.pixelSize * params.binFactor
+
+    # Anisotropic magnification, if asked for: a resample of the final sum
+    # (never of the frames or the shifts), so the output pixel size shrinks by
+    # the stretch. Off by default - equal scale factors - and then this is a
+    # no-op and the pixel size is the ordinary binned one.
+    stretched = mc.correctMag(image, params.magMaj, params.magMin,
+                              params.magAng)
+
+    if stretched is not None:
+        image = stretched
+        pixOut = pixOut / max(params.magMaj, params.magMin)
+
+    writeMrc(os.path.join(outDir, root + MC_MIC_SUFFIX), image, pixOut,
+             micDtype)
+    # The drift plot is in angstroms of the input grid - how far the specimen
+    # physically moved - which the resample does not change; it keeps the
+    # ordinary binned pixel size.
     writePlot(os.path.join(outDir, root + MC_PLOT_SUFFIX),
-              np.asarray(result['shifts']), params.pixelSize * params.binFactor)
+              np.asarray(result['shifts']),
+              params.pixelSize * params.binFactor)
     mark('write', t0)
 
     result = {
@@ -682,7 +728,8 @@ def main(argv=None):
         binFactor=args.bin_factor, tolerance=args.tol, group=args.group,
         groupLocal=args.group_local, patches=tuple(args.patch),
         iterations=args.iterations, bFactor=args.b_factor,
-        phaseOnly=args.phase_only)
+        phaseOnly=args.phase_only,
+        magMaj=args.mag_maj, magMin=args.mag_min, magAng=args.mag_ang)
 
     reader = buildReader(args, cache=len(todo))
     gain = loadGain(args.gain)

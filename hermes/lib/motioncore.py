@@ -97,6 +97,18 @@ class MotionParams:
     truncate: int = 0
     #: the frame the shifts are relative to, -1 for the central one
     frameRef: int = -1
+    #: anisotropic magnification of the final sum (MotionCor3 -Mag); equal
+    #: major and minor scale factors leave the image untouched
+    magMaj: float = 1.0
+    magMin: float = 1.0
+    magAng: float = 0.0
+    #: write the sums of the odd and the even frames as well (MotionCor3
+    #: -SplitSum): the frames are aligned once, only the summing splits
+    splitEvenOdd: bool = False
+    #: beam dose per frame (e/A^2) and the voltage (kV): with both (and a
+    #: pixel size) the sum is dose weighted, MotionCor3's -FmDose and -kV
+    dosePerFrame: float = 0.0
+    kV: float = 0.0
 
     @property
     def hasPatches(self) -> bool:
@@ -701,6 +713,43 @@ def alignMovie(xcfFft: jnp.ndarray,
             'plane': xcf, 'binXcf': binXcf}
 
 
+def correctMag(image, scaleMaj: float, scaleMin: float, angDeg: float):
+    """ Anisotropic magnification: stretch the summed image and return it.
+
+    This is what MotionCor3's -Mag <maj> <min> <ang> does, and like it it is
+    applied to the final sum only - the alignment runs on the un-stretched
+    frames. The image is stretched about its centre by scaleMaj/scaleMin along
+    the axis at angDeg (degrees from the horizontal, counterclockwise as the
+    movie is displayed). A no-op that returns None when the two scale factors
+    agree, which is the default, so it costs nothing on a movie that does not
+    ask for it.
+    """
+    import numpy as np
+    from scipy import ndimage
+
+    s = float(scaleMaj) / float(scaleMin)
+    if abs(s - 1.0) < 1e-5:
+        return None
+
+    img = np.asarray(image, dtype=np.float32)
+    ny, nx = img.shape
+    # The axis of the stretch, in image index coordinates (row, col). The angle
+    # is given in display coordinates (column right, row up); row index grows
+    # downward, hence the sign on the row component.
+    t = np.deg2rad(float(angDeg))
+    axis = np.array([-np.sin(t), np.cos(t)])
+    stretch = np.eye(2) + (s - 1.0) * np.outer(axis, axis)  # forward: out = S in
+    centre = np.array([ny / 2.0, nx / 2.0])
+    # affine_transform samples input[matrix @ out + offset], so matrix is the
+    # inverse stretch about the centre.
+    sInv = np.linalg.inv(stretch)
+    out = ndimage.affine_transform(
+        img, sInv, offset=centre - sInv @ centre,
+        order=1, mode='constant', cval=0.0)
+
+    return out
+
+
 def alignedSum(outFft: jnp.ndarray,
                shifts: jnp.ndarray,
                outShape: Sequence[int],
@@ -799,10 +848,18 @@ class PatchGrid:
     centres: np.ndarray
 
     @classmethod
-    def of(cls, plane: Plane, patches: Sequence[int]) -> 'PatchGrid':
+    def of(cls, plane: Plane, patches: Sequence[int], overlap: int = 0
+           ) -> 'PatchGrid':
         nx, ny = plane.nx, plane.ny
-        patX = nx // int(patches[0]) // 2 * 2
-        patY = ny // int(patches[1]) // 2 * 2
+        # `overlap` is the percentage by which a patch overlaps its neighbour in
+        # each dimension. MotionCor3 parses a third -Patch value for this and
+        # ignores it, so this is a feature that program never shipped; here it
+        # is real: the centres keep the tiling distance and the patch grows
+        # around them, so coverage stays complete at any overlap and 0 gives
+        # the non-overlapping grid back exactly.
+        shrink = max(1.0 - overlap / 100.0, 0.1)
+        patX = min(nx, int(nx // int(patches[0]) / shrink) // 2 * 2)
+        patY = min(ny, int(ny // int(patches[1]) / shrink) // 2 * 2)
         starts, centres = [], []
 
         for j in range(int(patches[1])):

@@ -213,6 +213,17 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                        default=DEFAULT_MC_PATCHES[1],
                        label='Patches Y',
                        help='Rows of the patch grid of the local stage.')
+        group.addParam('patchOverlap', params.IntParam, default=0,
+                       validators=[params.Range(0, 100, 'Overlap is a '
+                                                      'percentage, 0 to 100.')],
+                       label='Patches overlap (%)',
+                       help='How much each patch overlaps its neighbour, per '
+                            'dimension. The patch centres keep the tiling '
+                            'distance and the patches grow around them, so a '
+                            'bigger overlap measures the field on more, '
+                            'overlapping windows. MotionCor3 parses a third '
+                            '-Patch value for this and ignores it; here it is '
+                            'real. 0 (the default) is the non-overlapping grid.')
         group.addParam('bFactor', params.FloatParam, default=500.0,
                        validators=[params.Positive],
                        expertLevel=cons.LEVEL_ADVANCED,
@@ -269,6 +280,34 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                            'from tens of frames; choose full precision only '
                            'for a consumer that cannot read half-precision '
                            'MRC.')
+        form.addParam('splitEvenOdd', params.BooleanParam, default=False,
+                      label='Save even and odd micrographs',
+                      help='Besides the sum of all the frames, also write the '
+                           'sum of the odd frames and the sum of the even ones '
+                           '(two more micrographs per movie, _EVN and _ODD). The '
+                           'frames are aligned once, all together, and only the '
+                           'summing splits - as MotionCor3 does. The odd/even '
+                           'pair is a quick check that the motion is smooth '
+                           '(they should look alike) and a way to see the early '
+                           'and late dose separately.')
+        form.addParam('doApplyDoseFilter', params.BooleanParam, default=True,
+                      label='Apply dose weighting to the sum',
+                      help='Weight each frame by the accumulated beam dose '
+                           'before summing, so late (more damaged) frames '
+                           'contribute less at high resolution. This needs the '
+                           'per-frame dose and the voltage on the input set; '
+                           'when either is missing it is skipped, as '
+                           'MotionCor3 does. It changes only the summed '
+                           'micrograph, never the alignment.')
+        form.addParam('logShifts', params.BooleanParam, default=False,
+                      expertLevel=cons.LEVEL_ADVANCED,
+                      label='Print the per-frame shifts to the log',
+                      help='Write the whole per-frame shift table of each movie '
+                           'to the run log, as it finishes. The two numbers that '
+                           'sum it up (drift and unmodelled motion) are always '
+                           'on the output micrograph, so this is for looking at '
+                           'a single movie up close; off by default, because a '
+                           'run of fifty movies wants the log to stay readable.')
         form.addParam('stage', params.IntParam, default=6,
                       validators=[params.Range(1, 6)],
                       expertLevel=cons.LEVEL_ADVANCED,
@@ -323,6 +362,33 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                       validators=[params.GT(0, 'Must be greater than zero.')],
                       help='EER movies store subframes, which are grouped into '
                            'this number of frames before being read.')
+
+        form.addSection(label='Mag. correction')
+        form.addParam('doMagCor', params.BooleanParam, default=False,
+                      label='Correct anisotropic magnification?',
+                      help='Stretch the aligned micrograph along one axis to '
+                           'undo an anisotropic magnification. Like MotionCor3 '
+                           'this is applied to the final sum only - the '
+                           'alignment runs on the un-stretched frames. Off, and '
+                           'equal scale factors below, leave the image '
+                           'untouched.')
+        form.addParam('scaleMaj', params.FloatParam, default=1.0,
+                      condition='doMagCor',
+                      validators=[params.GT(0, 'Must be greater than zero.')],
+                      label='Major scale factor',
+                      help='Scale of the axis the correction stretches, relative '
+                           'to the other. 1.0 does nothing.')
+        form.addParam('scaleMin', params.FloatParam, default=1.0,
+                      condition='doMagCor',
+                      validators=[params.GT(0, 'Must be greater than zero.')],
+                      label='Minor scale factor',
+                      help='Scale of the other axis; only the ratio to the major '
+                           'factor is used.')
+        form.addParam('angDist', params.FloatParam, default=0.0,
+                      condition='doMagCor',
+                      label='Distortion angle (deg)',
+                      help='The major axis, in degrees from the horizontal of the '
+                           'displayed micrograph (counterclockwise).')
 
         # The thread count is what the binary decodes a movie on (see
         # _ioThreads): one reader decodes at the speed of one core whatever
@@ -410,15 +476,16 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         # relative to the project, and the program is another process.
         args = '"%s" --manifest "%s" --output-dir "%s" --reader %s ' \
                '--bin-factor %g --tol %g --group %d --group-local %d ' \
-               '--patch %d %d --iterations %d --b-factor %g ' \
-               '--eer-frames %d --workers %d --memory-budget-mb %d ' \
-               '--mic-dtype %s --stage %d --gain "%s" --gain-rot %d ' \
-               '--gain-flip %d %s%s' \
+               '--patch %d %d --patch-overlap %d --iterations %d ' \
+               '--b-factor %g --eer-frames %d --workers %d ' \
+               '--memory-budget-mb %d --mic-dtype %s --stage %d ' \
+               '--gain "%s" --gain-rot %d --gain-flip %d %s%s' \
                % (script, os.path.abspath(manifestFn),
                   os.path.abspath(self._getMcPath()), READER_VITRIO,
                   self.binFactor.get(), self.tolerance.get(),
                   self.group.get(), self.groupLocal.get(),
                   self.patchX.get(), self.patchY.get(),
+                  self.patchOverlap.get(),
                   self.iterations.get(), self.bFactor.get(),
                   self.nFrames.get(), self._ioThreads(),
                   self.memoryBudget.get(),
@@ -428,8 +495,26 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                   (' --phase-only' if self.phaseOnly.get() else '')
                   # The timing ladder is the only run that wants the per-step
                   # times; a full run stays quiet.
-                  + (' --print-times' if self.stage.get() < 6 else ''),
-                  self.extraParams.get())
+                  + (' --print-times' if self.stage.get() < 6 else ''))
+
+        # The anisotropic magnification resample of the final sum; equal scale
+        # factors (the default) leave it a no-op, so it is only sent when on.
+        if self.doMagCor.get():
+            args += (' --mag-maj %g --mag-min %g --mag-ang %g'
+                     % (self.scaleMaj.get(), self.scaleMin.get(),
+                        self.angDist.get()))
+
+        # Two more sums from the same alignment: the odd and the even frames.
+        if self.splitEvenOdd.get():
+            args += ' --split-even-odd'
+
+        # The dose weighting of the sum, from the acquisition the set carries;
+        # a zero dose or voltage makes the program skip it, as MotionCor3 does.
+        if self.doApplyDoseFilter.get():
+            args += ' --dose-per-frame %g --kv %g' \
+                    % (self._dosePerFrame(), self._kV())
+
+        args += self.extraParams.get()
         # The compiled GPU programs live in the run's temp folder (on the SSD):
         # every block of this run shares it, so the JIT compilation is paid once
         # per run instead of once per block. Concurrent blocks are safe - the
@@ -617,8 +702,12 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
             # the information MotionCor3 leaves in its per-movie Full.log, and
             # one file per movie in the extra folder is exactly what users
             # complain about. Same numbers the MovieAlignment and the plot
-            # carry: unbinned px, from the first frame.
-            self._logShifts(movieId, result)
+            # carry: unbinned px, from the first frame. An advanced option, off
+            # by default - a run of many movies wants the log to stay readable,
+            # and the two numbers that sum the table up are always on the
+            # output micrograph anyway.
+            if self.logShifts.get():
+                self._logShifts(movieId, result)
 
         if newIds:
             self._publishResults()
@@ -860,6 +949,29 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         as the motioncorr protocol uses it, or none if the set has no gain.
         """
         return self.inputMovies.get().getGain() or ''
+
+    def _dosePerFrame(self):
+        """ The per-frame beam dose of the input set, in e/A^2; 0 if unknown.
+
+        The dose weighting needs it together with the voltage and the pixel
+        size; when it is absent the program skips the weighting, exactly as
+        MotionCor3 does when its dose inputs are missing.
+        """
+        acquisition = self.inputMovies.get().getAcquisition()
+
+        if acquisition is None:
+            return 0.0
+
+        return float(acquisition.getDosePerFrame() or 0.0)
+
+    def _kV(self):
+        """ The accelerating voltage of the input set, in kV; 0 if unknown. """
+        acquisition = self.inputMovies.get().getAcquisition()
+
+        if acquisition is None:
+            return 0.0
+
+        return float(acquisition.getVoltage() or 0.0)
 
     def _ioThreads(self):
         """ The cores the binary decodes on, from the one thread count.
