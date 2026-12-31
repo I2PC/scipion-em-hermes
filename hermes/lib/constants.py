@@ -119,6 +119,15 @@ ATTR_DIFF_DOSE = '_DIFF_TO_DOSE_PER_ANGSTROM2'
 ATTR_GLOBAL_DOSE = '_GLOBAL_DOSE_PER_ANGSTROM2'
 ATTR_USING_EXPERIMENTAL = '_USING_EXPERIMENTAL_DOSE'
 
+# ---------------------------------------------------------------------------
+# Metadata added to the output micrographs of the motion correction: the two
+# numbers that say whether a movie was worth aligning. They are attributes, so
+# they reach the set's table as columns the way the dose numbers do (a label or
+# a comment is not a column).
+# ---------------------------------------------------------------------------
+ATTR_MC_DRIFT = '_DRIFT_PX'
+ATTR_MC_UNMODELLED = '_UNMODELLED_PX'
+
 DOSE_PLOT = 'dose_analysis_plot.png'
 DOSE_DIFF_PLOT = 'dose_analysis_diff_plot.png'
 

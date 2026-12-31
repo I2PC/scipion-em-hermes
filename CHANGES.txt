@@ -243,23 +243,25 @@
   three extra digits of a float32, and half the output is half the directory.
   mrcfile writes float16 as MRC mode 12, which xmipp reads back as its own half
   type, so the viewer and every downstream protocol are unaffected.
-* The alignment now reports itself in the run log, as the motioncorr protocol
-  does in a per-movie Full.log - but in the log and not in a file, because a
-  directory of one log per movie is what users complain about. Each movie, as
-  it finishes, prints the cost of each step that took to align it (decode and
-  transform, upload, global alignment, patch alignment, sum, write), its
-  per-frame global shift (px, from the first frame) and three numbers that
-  say whether this movie was worth aligning: the drift (how far the frames
-  wander from the reference, px), the unmodelled motion (the RMS of the raw
-  trajectory against its smoothed version - what the least-squares drift model
-  cannot explain, and the number that flags a movie with jumps or bends), and
-  whether the iteration converged. All of it falls out of the trajectory and
-  the steps the alignment already ran, so it costs nothing. The two numbers
-  are also on the output micrograph, in the label and the comment - the two
-  standard fields of every object - so the set's table shows the drift and
-  the unmodelled motion of each micrograph as two columns. The shift plot now
-  starts at (0,0) with the first frame drawn at the origin, as motioncorr's
-  plot does.
+* The alignment reports itself in the run log, as the motioncorr protocol does
+  in a per-movie Full.log - but in the log and not in a file, because a
+  directory of one log per movie is what users complain about. Each movie prints
+  its per-frame global shift (px, from the first frame) and three numbers that
+  say whether it was worth aligning: the drift (how far the frames wander from
+  the reference, px), the unmodelled motion (the RMS of the raw trajectory
+  against its smoothed version - what the least-squares drift model cannot
+  explain, and the number that flags a movie with jumps or bends), and whether
+  the iteration converged. All of it falls out of the trajectory the alignment
+  already computed, so it costs nothing. The two numbers also reach the output
+  micrograph as attributes - _DRIFT_PX and _UNMODELLED_PX - the same way the
+  dose analysis carries its measurements, so the set's table shows the drift and
+  the unmodelled motion of each micrograph as two real columns. (A label or a
+  comment is not a column and does not show.) The shift plot starts at (0,0)
+  with the first frame drawn at the origin, as motioncorr's plot does.
+* The cost of each step (decode and transform, upload, global alignment, patch
+  alignment, sum, write) is printed live, per movie, only under --print-times:
+  a run that is fast has nothing to diagnose and the lines are noise, so the
+  protocol turns them on only for the timing ladder (stage < 6).
 * The frames of a movie are decoded on several cores. One reader decodes one
   movie at the speed of one thread whatever the format - the LZW of a TIFF,
   the raw read of an MRC, the event counting of an EER are all single-reader

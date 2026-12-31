@@ -150,6 +150,11 @@ def parseArgs(argv=None):
                              '(default: %(default)s). Below 6 nothing is '
                              'written; the mean wall and CPU time of every '
                              'stage that ran is printed at the end.')
+    parser.add_argument('--print-times', action='store_true',
+                        help='print the wall and CPU time of every step, live '
+                             'per movie and as a block mean. Off by default: a '
+                             'run that is fast has nothing to diagnose, and the '
+                             'lines are noise. The timing ladder turns it on.')
     parser.add_argument('--overwrite', action='store_true',
                         help='align again the movies that already have a '
                              'result.')
@@ -402,7 +407,8 @@ def _prefetchBatches(reader, path, frames, gain=None, shards=1):
 
 
 def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
-               micDtype='float32', shards=1, stage=6, timings=None):
+               micDtype='float32', shards=1, stage=6, timings=None,
+               printTimes=False):
     """ The aligned micrograph and the measurement of one movie.
 
     Returns (micrographName, resultDict) where resultDict holds the shifts and
@@ -432,8 +438,10 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
     def begin(name):
         t = now()
         # The start, as it happens: watching a run means knowing which step a
-        # movie is in now, and the log is where that is seen.
-        if timings is not None:
+        # movie is in now. Off unless --print-times: a run that is fast has
+        # nothing to diagnose, and the lines are the noise, not the news. The
+        # timing ladder (--stage) turns them back on.
+        if printTimes:
             print('hermes: movie %s  [%s]  %s start'
                   % (entry['id'], _stamp(t[2]), name), flush=True)
         return t
@@ -442,6 +450,7 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
         wall = time.perf_counter() - t0[0]
         if timings is not None:
             timings.append((name, wall, time.process_time() - t0[1]))
+        if printTimes:
             print('hermes: movie %s  [%s]  %s %5.2f s'
                   % (entry['id'], _stamp(time.time()), name, wall),
                   flush=True)
@@ -680,19 +689,20 @@ def main(argv=None):
                                          args.gain_flip, params,
                                          args.output_dir, args.mic_dtype,
                                          shards=args.workers, stage=args.stage,
-                                         timings=timings)
+                                         timings=timings,
+                                         printTimes=args.print_times)
             base.update(result)
             base['micrograph'] = micName
             aligned += 1
 
-            # Each step already printed its start and finish as it ran; this is
-            # the one-line total for the movie, so a slow movie stands out in
-            # the log without adding up the lines above it by hand.
-            steps = timings[stageStart:]
-            if steps:
-                total = sum(w for _n, w, _c in steps)
-                print('hermes: movie %s total %.2f s'
-                      % (entry['id'], total), flush=True)
+            # The one-line total for the movie, only when the timing ladder is
+            # on (--print-times); a fast run does not want it.
+            if args.print_times:
+                steps = timings[stageStart:]
+                if steps:
+                    total = sum(w for _n, w, _c in steps)
+                    print('hermes: movie %s total %.2f s'
+                          % (entry['id'], total), flush=True)
 
             if args.verbose and args.stage >= 6:
                 print('movie_%06d aligned in %d iteration(s), %d frame(s)'
@@ -709,7 +719,7 @@ def main(argv=None):
         if args.stage >= 6:
             writeResult(args.output_dir, entry['id'], base)
 
-    if timings:
+    if args.print_times and timings:
         # The stage ladder (see --stage): mean wall and mean CPU time of every
         # step that ran, over the movies of the block, with the load the block
         # saw - a timing without its load is an anecdote.

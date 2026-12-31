@@ -58,7 +58,9 @@ from pwem.objects import (Image, Micrograph, MovieAlignment, SetOfMicrographs,
 from pwem.protocols import EMProtocol
 
 from .. import Plugin
-from ..lib.constants import (DEFAULT_EER_FRAMES, DEFAULT_MC_BATCH_SIZE,
+from ..lib.attributes import setAttribute
+from ..lib.constants import (ATTR_MC_DRIFT, ATTR_MC_UNMODELLED,
+                             DEFAULT_EER_FRAMES, DEFAULT_MC_BATCH_SIZE,
                              DEFAULT_MC_GROUP, DEFAULT_MC_GROUP_LOCAL,
                              DEFAULT_MC_ITERATIONS, DEFAULT_MC_PATCHES,
                              DEFAULT_MC_TOLERANCE, DEFAULT_MEMORY_BUDGET_MB,
@@ -411,7 +413,10 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                   OUTPUT_DTYPES[self.micPrecision.get()], self.stage.get(),
                   self._gainFn(),
                   self.gainRot.get(), self.gainFlip.get(),
-                  ' --phase-only' if self.phaseOnly.get() else '',
+                  (' --phase-only' if self.phaseOnly.get() else '')
+                  # The timing ladder is the only run that wants the per-step
+                  # times; a full run stays quiet.
+                  + (' --print-times' if self.stage.get() < 6 else ''),
                   self.extraParams.get())
         # The compiled GPU programs live in the run's temp folder (on the SSD):
         # every block of this run shares it, so the JIT compilation is paid once
@@ -714,9 +719,13 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         mic.setMicName(movie.getMicName())
         mic.setFileName(micFn)
         mic.setSamplingRate(float(result['micSamplingRate']))
-        mic.setObjLabel('drift %.1f px' % result.get('driftRms', 0.0))
-        mic.setObjComment('unmodelled %.2f px'
-                          % result.get('spikeRms', 0.0))
+        # The two numbers that say whether the movie was worth aligning, as
+        # attributes so they reach the set's table as columns - the way the
+        # dose analysis carries its measurements. A label or a comment is not
+        # a column and does not show.
+        setAttribute(mic, ATTR_MC_DRIFT, float(result.get('driftRms', 0.0)))
+        setAttribute(mic, ATTR_MC_UNMODELLED,
+                     float(result.get('spikeRms', 0.0)))
         mic.plotGlobal = Image(
             location=os.path.join(self._getMcPath(),
                                   removeBaseExt(os.path.basename(

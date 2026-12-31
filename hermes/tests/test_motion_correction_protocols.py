@@ -39,6 +39,7 @@ if pw.Config.getDomain() is None:
     pw.Config.setDomain('pwem')
 
 from ..protocols import HermesProtMotionCorrection
+from ..lib.constants import ATTR_MC_DRIFT, ATTR_MC_UNMODELLED
 
 N_FRAMES = 10
 DIM = 512
@@ -166,10 +167,13 @@ class TestMotionCorrection(BaseTest):
             self.assertTrue(mic.plotGlobal.getFileName()
                             and os.path.exists(mic.plotGlobal.getFileName()))
 
-            # The label and the comment carry the alignment summary: the
-            # drift and the unmodelled motion of the movie, in pixels.
-            self.assertIn('drift', mic.getObjLabel())
-            self.assertIn('unmodelled', mic.getObjComment())
+            # The drift and the unmodelled motion reach the micrograph as
+            # attributes (columns of the set), not as a label or a comment.
+            self.assertTrue(hasattr(mic, ATTR_MC_DRIFT)
+                            and hasattr(mic, ATTR_MC_UNMODELLED))
+            self.assertGreaterEqual(getattr(mic, ATTR_MC_DRIFT).get(), 0.0)
+            self.assertGreaterEqual(getattr(mic, ATTR_MC_UNMODELLED).get(),
+                                    0.0)
 
     def test_the_patch_stage_also_produces(self):
         prot = self.runCorrection(patchX=2, patchY=2)
