@@ -363,11 +363,17 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir):
     xcf = mc.Plane.xcf(shape)
     out = mc.Plane.binned(shape, params.binFactor)
 
-    # The full transform of a frame is held only until it has fed both crops, and
-    # the crops themselves go straight to the host, so the GPU never holds more
-    # of the movie than the chunk being transformed and, at the end, the two
-    # grids the alignment works on.
-    xcfParts, outParts = [], []
+    # The two host grids are preallocated and filled chunk by chunk. Building a
+    # list and concatenating it would hold the whole crop twice at once - the
+    # parts and their copy - and on a box already near its memory limit that
+    # transient is what tips the run into swap, which is far more expensive here
+    # than any kernel. The output crop is only wanted by the path that sums it
+    # (the global-only one); the patch stage never reads it, so it is not even
+    # computed or stored when patches are on.
+    needOut = not params.hasPatches
+    planes = (xcf, out) if needOut else (xcf,)
+    xcfHost = np.empty((nFrames,) + xcf.cmp, dtype=np.complex64)
+    outHost = np.empty((nFrames,) + out.cmp, dtype=np.complex64) if needOut else None
 
     gainT = gain
 
@@ -382,20 +388,26 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir):
     # The decode, the gain and the stack happen on a side thread (see
     # _prefetchBatches) so they overlap the GPU transform instead of queueing in
     # front of it; the batches arrive already corrected and ready to upload.
-    for batch in _prefetchBatches(reader, path, frames, gainT):
-        xcfPart, outPart = mc.fftAndCrop(batch, xcf, out)
-        xcfParts.append(np.asarray(xcfPart))
-        outParts.append(np.asarray(outPart))
+    # Depth 1, not 2: one batch ahead hides the decode under the transform, and
+    # the second ahead buys nothing (the transform is the faster of the two)
+    # while it holds a further ~450 MB of decoded movie in the queue - the
+    # difference, on a box near its memory limit, between staying in RAM and
+    # starting to swap. Each chunk's crop is written straight into its slice
+    # of the preallocated grid.
+    row = 0
 
-    xcfFft = jnp.asarray(np.concatenate(xcfParts))
-    # The output crop stays on the host until the very end: the alignment and the
-    # patch stage never touch it, and on a 6 GB card its 700 MB is exactly the
-    # room the patch stage needs. It is uploaded only by the path that sums it.
-    outHost = np.concatenate(outParts)
-    # The concatenation is what the alignment wants; the chunks it is made of
-    # are twice the memory it is, and holding them through the alignment is
-    # what overflows a 6 GB card.
-    xcfParts, outParts = None, None
+    for batch in _prefetchBatches(reader, path, frames, gainT, depth=1):
+        crops = mc.fftAndCrop(batch, *planes)
+        xcfPart = crops[0]
+        n = xcfPart.shape[0]
+        xcfHost[row:row + n] = np.asarray(xcfPart)
+
+        if needOut:
+            outHost[row:row + n] = np.asarray(crops[1])
+
+        row += n
+
+    xcfFft = jnp.asarray(xcfHost)
 
     result = mc.alignMovie(xcfFft, shape, params)
     jax.block_until_ready(result['shifts'])
@@ -405,7 +417,6 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir):
         # the patch stage works on the straightened real stack; the transform it
         # came from is another 900 MB it does not need to carry
         xcfFft = None
-        outHost = None
         grid = mc.PatchGrid.of(xcf, params.patches)
         patch = mc.relativePatchShifts(
             mc.patchShifts(framesReal, grid, params, result['binXcf']))

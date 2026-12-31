@@ -215,3 +215,15 @@
   run and not once per block. What is left of the wall clock is reading the movie
   off disk and the raw transform of it, which is exact and irreducible - the
   alignment is no longer the bottleneck.
+* The memory of one run is bounded by one movie and not by the whole block.
+  The reader keeps only two open readers, because a TIFF reader keeps its whole
+  file mapped and a cache sized to the block pinned ~150 MB per movie until the
+  cache filled (measured: the RSS floor rose one file per movie across a block);
+  the host grids are filled in place instead of built as a list and
+  concatenated, which briefly held the whole crop twice; the output crop is not
+  computed at all when the patch stage runs, which never reads it; the real
+  stack the patch stage works on is half precision, cast back to single only in
+  the one patch or frame it feeds to the GPU's fft, so nothing is lost where it
+  matters; and the read-ahead holds one batch, not two. A block of 25 movies
+  now runs at a flat ~3.3 GB instead of growing to 6 GB and into swap, which is
+  what made the late movies of a long block slow.

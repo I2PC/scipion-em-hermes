@@ -101,9 +101,15 @@ class VitrioFrameReader:
         self._vio = vio
         self.eerFrames = int(eerFrames)
         self.workers = max(1, int(workers))
-        # One open reader per movie of the batch: reopening a stack costs more
-        # than reading a frame from it, so the cache is sized to the batch.
-        self.cache = int(cache) if cache else max(16, 4 * self.workers)
+        # How many open readers to keep between movies. This is deliberately
+        # tiny: a TIFF reader keeps its whole file mapped, so a cached reader
+        # pins ~150 MB of the movie in the process for as long as it is kept,
+        # and a process that aligns a block of movies one after another would
+        # accumulate one such mapping per movie (measured: the RSS floor rose
+        # ~155 MB per movie until the cache filled). The movies are read
+        # sequentially, so only the current one (plus one) is ever wanted, and
+        # reopening a file on a miss costs milliseconds, not the memory.
+        self.cache = int(cache) if cache else 2
         self.memoryBudget = max(1, int(memoryBudgetMb)) * 1024 * 1024
         self.maxInFlight = max(1, int(maxInFlight))
         self._executor = None

@@ -822,14 +822,24 @@ def interpGroups(groupShifts: jnp.ndarray, groups: Sequence[Tuple[int, int]],
 
 
 def realStack(fft: jnp.ndarray, plane: Plane, shifts: Optional[jnp.ndarray] = None,
-              chunkSize: int = CHUNK_SIZE) -> jnp.ndarray:
-    """ The frames themselves, each one moved back by its own shift. """
+              chunkSize: int = CHUNK_SIZE,
+              dtype=jnp.float16) -> jnp.ndarray:
+    """ The frames themselves, each one moved back by its own shift.
+
+    Kept in `dtype` (half precision by default): this is the largest array the
+    patch stage holds for the whole movie, and halving it is the one place
+    float16 pays - the GPU has no complex16, so the alignment transform cannot
+    be halved, but the real stack can. The consumers (patchShifts, patchSum)
+    cast the single patch or frame they transform back to float32, which jax's
+    fft needs, so the storage is half and the arithmetic on the transform is
+    full precision.
+    """
     freqs = Frequencies.of(plane)
     out = []
 
     for part in _chunks(fft.shape[0], chunkSize):
         moved = fft[part] if shifts is None else fft[part] * freqs.ramp(-shifts[part])
-        out.append(jnp.fft.irfft2(moved, s=(plane.ny, plane.nx)))
+        out.append(jnp.fft.irfft2(moved, s=(plane.ny, plane.nx)).astype(dtype))
 
     return jnp.concatenate(out)
 
@@ -857,7 +867,10 @@ def patchShifts(frames: jnp.ndarray, grid: PatchGrid, params: MotionParams,
     patchParams = replace(params, bFactor=B_FACTOR_PATCH)
 
     for p, (startX, startY) in enumerate(grid.starts):
+        # the stack is stored in half precision to halve its memory; the one
+        # patch being transformed is small, and jax's fft wants float32
         block = frames[:, startY:startY + grid.size[0], startX:startX + grid.size[1]]
+        block = block.astype(jnp.float32)
         _, groupTotal, iterations, error = alignStack(
             jnp.fft.rfft2(block), plane, patchParams, binZ=params.groupLocal,
             # the patch grid is the alignment grid, so the tolerance needs no
@@ -944,7 +957,9 @@ def _patchFrameSum(frame, shiftsF, keepF, w0, xx, yy, plane, out):
     # within a shift's width of the border
     srcX = jnp.floor(xx - movedX).astype(jnp.int32) % plane.nx
     srcY = jnp.floor(yy - movedY).astype(jnp.int32) % plane.ny
-    resampled = frame[srcY, srcX]
+    # the gather itself is exact at whatever precision the stack is stored in;
+    # the transform the crop runs through wants float32
+    resampled = frame[srcY, srcX].astype(jnp.float32)
 
     return cropFft(jnp.fft.rfft2(resampled)[None], out)[0]
 
