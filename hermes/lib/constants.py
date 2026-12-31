@@ -173,8 +173,14 @@ MC_MIC_SUFFIX = '_aligned_mic.mrc'
 MC_PLOT_SUFFIX = '_global_shifts.png'
 #: movies handed to the binary in one call: they share one process, one JAX
 #: context and one gain reference, and are aligned one at a time (the GPU
-#: memory is the per-movie limit, not the batch size)
-DEFAULT_MC_BATCH_SIZE = 4
+#: memory is the per-movie limit, not the batch size). Sixteen, not a handful:
+#: every block is a fresh process paying ~8-10 s of python/jax startup plus up
+#: to ~20 s of poll latency before the next one, and that is ~4 s per movie at
+#: a batch of four but ~1 s at sixteen; the memory of a block is flat per movie
+#: (the reader keeps two open readers, not one per movie), so a long block costs
+#: nothing. Measured on 30 movies: blocks of four ran 21 s/movie of wall time,
+#: of which ~4 was startup, while the steady per-movie work is ~12.
+DEFAULT_MC_BATCH_SIZE = 16
 #: the convergence tolerance, in unbinned px, a parity target for the
 #: MotionCor3 it is measured against
 DEFAULT_MC_TOLERANCE = 0.2

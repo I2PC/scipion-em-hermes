@@ -226,4 +226,68 @@
   the one patch or frame it feeds to the GPU's fft, so nothing is lost where it
   matters; and the read-ahead holds one batch, not two. A block of 25 movies
   now runs at a flat ~3.3 GB instead of growing to 6 GB and into swap, which is
-  what made the late movies of a long block slow.
+  what made the late movies of a long block slow. The program had the same leak
+  of its own: it asked the reader for a cache of one per movie in the batch
+  (cache=len(todo)), which re-pinned the whole block; it now takes the reader's
+  default of two, and the movies of a block are read one after another so two
+  readers is all the access pattern needs.
+* The gain is no longer a pointer on the form: it is taken from the input set
+  (inputMovies.getGain()), the way the motioncorr protocol takes it. The
+  orientation of the gain stays as two advanced parameters (rot, flip), default
+  no change, because the orientation is not always estimated and the user must
+  be able to correct it. The separate "IO threads" parameter is gone: the one
+  general thread count of the parallel section is what the user sets, and the
+  reader is handed a share of it.
+* The output micrograph is half precision by default (an advanced choice,
+  float16/float32): a micrograph summed from tens of frames does not want the
+  three extra digits of a float32, and half the output is half the directory.
+  mrcfile writes float16 as MRC mode 12, which xmipp reads back as its own half
+  type, so the viewer and every downstream protocol are unaffected.
+* The alignment now reports itself in the run log, as the motioncorr protocol
+  does in a per-movie Full.log - but in the log and not in a file, because a
+  directory of one log per movie is what users complain about. Each movie, as
+  it finishes, prints its per-frame global shift (px, from the first frame)
+  and three numbers that say whether this movie was worth aligning: the drift
+  (how far the frames wander from the reference, px), the unmodelled motion
+  (the RMS of the raw trajectory against its smoothed version - what the
+  least-squares drift model cannot explain, and the number that flags a movie
+  with jumps or bends), and whether the iteration converged. All three fall
+  out of the trajectory the alignment already computed, so they cost nothing.
+  The shift plot now starts at (0,0) with the first frame drawn at the origin,
+  as motioncorr's plot does.
+* The frames of a movie are decoded on several cores. One reader decodes one
+  movie at the speed of one thread whatever the format - the LZW of a TIFF,
+  the raw read of an MRC, the event counting of an EER are all single-reader
+  affairs - and the decode was the slowest part of the alignment and the one
+  the GPU sat idle through. The binary now slices the frame range over as
+  many readers and threads as the thread count says, each shard decoding and
+  gain-correcting its own frames into the same queue; the chunks arrive in
+  shard order and are placed by frame number. Byte-identical results, and
+  measured on a 50-frame movie: TIFF 5.4 -> 1.4 s, MRC 3.3 -> 0.9 s, EER
+  1.8 -> 0.6 s at eight shards.
+* The run log no longer repeats itself: the base class's "Waiting N before
+  checking again" poll line and the per-poll "Published N movies" line are gone
+  (each movie already announced itself with its shift table), and "Input closed"
+  is said once, at the transition, not on every poll.
+* The default movies per batch is 16, not 4: the JAX context and CUDA buffers
+  are seconds each and MotionCor3 pays them per movie, so at four the process
+  startup alone is worth a third of a movie's alignment.
+* The movies of a batch reach the database once per block, not once per movie:
+  the program leaves a result file per movie and the protocol collects a whole
+  block at once when the block's program has returned, and the result files are
+  deleted when the block is in the database (a Continue finds a published
+  movie in the output set, not in a file).
+* The batches of a run run one after another, not at the same time. A block
+  saturates the box by itself - the decode threads plus the transform dispatch
+  and a couple of gigabytes of memory - and two blocks at once ask for twice
+  the RAM and steal the decode's time from each other: the same movie decoded
+  in 2.2 s with one block and past 11 s with two, the two processes together
+  asking for ~17 GB on a 15 GB box. The batches of a run are the same shape of
+  work one after another, so waiting for the previous one costs nothing.
+* The program stops where the protocol tells it to: an advanced "Pipeline
+  stage" parameter (1 decode, 2 +FFT and upload, 3 +global alignment,
+  4 +patch alignment, 5 +sum, 6 +write the outputs, default 6). Below 6
+  nothing is written, the run prints the mean wall and CPU time of every stage
+  that ran with the load it saw, and closes cleanly. It is the ladder the
+  speed work of the protocol is measured on: the cost of each phase with the
+  box in the state it is in.

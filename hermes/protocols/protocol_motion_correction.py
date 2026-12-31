@@ -39,6 +39,7 @@
 import hashlib
 import json
 import os
+import time
 from os.path import exists, getsize
 
 import numpy as np
@@ -61,8 +62,9 @@ from ..lib.constants import (DEFAULT_EER_FRAMES, DEFAULT_MC_BATCH_SIZE,
                              DEFAULT_MC_GROUP, DEFAULT_MC_GROUP_LOCAL,
                              DEFAULT_MC_ITERATIONS, DEFAULT_MC_PATCHES,
                              DEFAULT_MC_TOLERANCE, DEFAULT_MEMORY_BUDGET_MB,
-                             DEFAULT_WORKERS, MC_DIR, MC_FILE_PATTERN,
-                             MC_PLOT_SUFFIX, READERS, READER_VITRIO)
+                             DEFAULT_OUTPUT_DTYPE, MC_DIR, MC_FILE_PATTERN,
+                             MC_PLOT_SUFFIX, OUTPUT_DTYPES, READERS,
+                             READER_VITRIO)
 from ..lib.streaming_base import HermesStreamingBase
 
 MC_SCRIPT = 'hermes_motion_correction.py'
@@ -84,10 +86,10 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
     **Movies per batch** is how many movies a single call of the program
     aligns. The cost that a batch amortizes is bigger here than anywhere else
     in the plugin - the JAX context and the CUDA buffers are seconds each, and
-    MotionCor3 pays them per movie - so a batch of four is already comfortably
-    faster than the reference; the limit is the GPU memory, which is a
-    per-movie matter, not the batch size. Small batches react sooner in
-    streaming.
+    MotionCor3 pays them per movie - so the default is a batch of sixteen: at
+    four, the process startup alone is worth about a third of a movie's
+    alignment. The memory of a batch is flat per movie, so a long batch costs
+    nothing; small batches only answer sooner in streaming.
 
     ## Alignment
 
@@ -131,6 +133,21 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         self.streamClosed = False
         self.finished = False
         self.inputSize = 0
+        #: ids of every movie whose block has run, whether or not the program
+        #: wrote a result for it. The run ladder (stage < 6) writes no results
+        #: at all, and "done" must be measured in blocks then, not in the
+        #: published rows a full run counts.
+        self.blockDoneIds = set()
+        #: index of the last inserted batch step, so the next batch waits for
+        #: it: a block saturates the box by itself (see _insertBatchSteps),
+        #: two at once only steal from each other.
+        self._lastBatchStepId = None
+        #: set when a block's program has returned, so the executor's poll
+        #: collects and publishes that whole block once, instead of publishing
+        #: each movie the moment its json appears (a database round trip per
+        #: movie). Transient: a Continue re-runs the blocks, and the ones whose
+        #: jsons already exist return at once and set it again.
+        self._blockDone = False
 
     # -------------------------- DEFINE param functions ----------------------
     def _defineParams(self, form):
@@ -144,27 +161,27 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                       label=Message.LABEL_INPUT_MOVS,
                       help='Select the movies to align. The set may still be '
                            'growing: movies are aligned as they arrive.')
-        form.addParam('gainImage', params.PointerParam, pointerClass='Image',
-                      default=None, allowsNull=True,
-                      label='Gain image',
-                      help='The gain reference every frame is divided by '
-                           'before being aligned. When empty, the gain '
-                           'associated with the input set is used, if any.')
+        # The gain reference is the one the set carries (as the motioncorr
+        # protocol uses it), not a free pointer: a set of movies comes with
+        # its gain, and picking a different one here would be a way to
+        # divide by something the movies were not shot with.
         form.addParam('gainRot', params.IntParam, default=0,
                       validators=[params.Range(0, 3, 'Rotations go from '
                                                      '0 to 3.')],
                       expertLevel=cons.LEVEL_ADVANCED,
                       label='Gain rotations (90 degrees, counterclockwise)',
                       help='How many counterclockwise rotations of 90 degrees '
-                           'the gain image needs to match the movies.')
+                           'the gain the input set carries needs to match '
+                           'the movies.')
         form.addParam('gainFlip', params.IntParam, default=0,
                       validators=[params.Range(0, 2, 'The flip is 0 (none), '
                                                      '1 (left-right) or '
                                                      '2 (up-down).')],
                       expertLevel=cons.LEVEL_ADVANCED,
                       label='Gain flip',
-                      help='Flip applied to the gain after the rotations: 0 '
-                           'none, 1 left-right, 2 up-down.')
+                      help='Flip applied to the gain the input set carries, '
+                           'after the rotations: 0 none, 1 left-right, '
+                           '2 up-down.')
 
         group = form.addGroup('Alignment')
         group.addParam('binFactor', params.FloatParam, default=2.0,
@@ -240,11 +257,11 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                       help='EER movies store subframes, which are grouped '
                            'into this number of frames before being read. '
                            'Ignored for other formats.')
-        form.addParam('workers', params.IntParam, default=DEFAULT_WORKERS,
-                      expertLevel=cons.LEVEL_ADVANCED,
-                      validators=[params.Positive],
-                      label='IO threads per batch',
-                      help='Threads the reader uses to go through a movie.')
+        # There is no separate "IO threads" parameter: the general thread
+        # count (the parallel section below) is the one the user sets, and the
+        # reader is handed a share of it (see _ioThreads). Asking twice for
+        # the same thing, on two different lines of the form, is where users
+        # get lost.
         form.addParam('memoryBudget', params.IntParam,
                       default=DEFAULT_MEMORY_BUDGET_MB,
                       expertLevel=cons.LEVEL_ADVANCED,
@@ -252,6 +269,28 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                       label='Memory per movie (MB)',
                       help='Frames are read and transformed in chunks of at '
                            'most this many megabytes.')
+        form.addParam('micPrecision', params.EnumParam,
+                      choices=OUTPUT_DTYPES,
+                      default=OUTPUT_DTYPES.index(DEFAULT_OUTPUT_DTYPE),
+                      expertLevel=cons.LEVEL_ADVANCED,
+                      label='Micrograph precision',
+                      help='Storage type of the output micrographs. Half '
+                           'precision halves the size of the output and is '
+                           'well within the precision of a micrograph summed '
+                           'from tens of frames; choose full precision only '
+                           'for a consumer that cannot read half-precision '
+                           'MRC.')
+        form.addParam('stage', params.IntParam, default=6,
+                      validators=[params.Range(1, 6)],
+                      expertLevel=cons.LEVEL_ADVANCED,
+                      label='Pipeline stage',
+                      help='Stop the program after this stage: 1 decode, '
+                           '2 +FFT and upload, 3 +global alignment, 4 +patch '
+                           'alignment, 5 +sum, 6 +write the outputs. Below 6 '
+                           'nothing is written and the output sets stay '
+                           'empty: this is the timing ladder, the program '
+                           'prints the mean wall and CPU time of every stage '
+                           'that ran. Leave at 6 for a real run.')
         form.addParam('extraParams', params.StringParam, default='',
                       expertLevel=cons.LEVEL_ADVANCED,
                       label='Additional program parameters',
@@ -271,7 +310,26 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                            'cards let more of them run at the same time.',
                       condition='useGpu')
 
-        form.addParallelSection(threads=4, mpi=1)
+        # The thread count is what the binary decodes a movie on (see
+        # _ioThreads): one reader decodes at the speed of one core whatever
+        # the format, so this number is the decode parallelism, and eight
+        # shards is where the measurement stops buying anything back.
+        form.addParallelSection(threads=8, mpi=1)
+
+    def _streamingSleepOnWait(self):
+        """ The idle poll, without the announcement.
+
+        The base class logs "Waiting N now before checking again for new
+        input" on every poll, and a run with a closed input does that every
+        ten seconds for as long as the last movie takes. The poll sleeps in
+        silence instead: the log already says what changes (a batch inserted,
+        the input closing, a movie published), and a timer announcing that it
+        is about to wait is the one line users want gone.
+        """
+        sleepOnWait = self._getStreamingSleepOnWait()
+
+        if sleepOnWait > 0:
+            time.sleep(sleepOnWait)
 
     # --------------------------- STEPS functions -----------------------------
     def stepsGeneratorStep(self):
@@ -283,6 +341,7 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         step close the outputs.
         """
         self._initialize()
+        closedAnnounced = False
 
         while True:
             # A failed step makes the executor stop and then join every
@@ -299,12 +358,10 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
             if self.finished:
                 break
 
-            if self.streamClosed:
-                self.info('Input closed: %d movie(s) still being aligned, '
-                          '%d waiting to be published.'
-                          % (len(self.insertedIds) - len(self.results)
-                             - len(self.failedIds),
-                             len(self.results) - len(self.alignedIds)))
+            if self.streamClosed and not closedAnnounced:
+                closedAnnounced = True
+                self.info('Input closed: %d movie(s) to align.'
+                          % len(self.insertedIds))
 
             self._streamingSleepOnWait()
 
@@ -316,8 +373,13 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         """ Align one batch: the only place pixels are read, and they are
         read by another process.
         """
+        # A movie is done if it is already in the output set (published) or if
+        # its result json still sits on disk (aligned, not yet published). The
+        # json is the fallback for a run that dies between the two, and it is
+        # what a Continue without a database (a run kept in files) reads back.
         pending = [i for i in movieIds
-                   if not exists(self._getMcResultPath(i))]
+                   if i not in self.alignedIds
+                   and not exists(self._getMcResultPath(i))]
 
         if not pending:
             self.info('Skipping batch of %d movie(s), already aligned.'
@@ -336,15 +398,18 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                '--bin-factor %g --tol %g --group %d --group-local %d ' \
                '--patch %d %d --iterations %d --b-factor %g ' \
                '--eer-frames %d --workers %d --memory-budget-mb %d ' \
-               '--gain "%s" --gain-rot %d --gain-flip %d %s%s' \
+               '--mic-dtype %s --stage %d --gain "%s" --gain-rot %d ' \
+               '--gain-flip %d %s%s' \
                % (script, os.path.abspath(manifestFn),
                   os.path.abspath(self._getMcPath()), READER_VITRIO,
                   self.binFactor.get(), self.tolerance.get(),
                   self.group.get(), self.groupLocal.get(),
                   self.patchX.get(), self.patchY.get(),
                   self.iterations.get(), self.bFactor.get(),
-                  self.nFrames.get(), self.workers.get(),
-                  self.memoryBudget.get(), self._gainFn(),
+                  self.nFrames.get(), self._ioThreads(),
+                  self.memoryBudget.get(),
+                  OUTPUT_DTYPES[self.micPrecision.get()], self.stage.get(),
+                  self._gainFn(),
                   self.gainRot.get(), self.gainFlip.get(),
                   ' --phase-only' if self.phaseOnly.get() else '',
                   self.extraParams.get())
@@ -376,6 +441,14 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                 self.failedIds.update(pending)
 
             raise
+        finally:
+            # The block is over, aligned or not. Let the executor's next poll
+            # collect and publish every movie this block left behind, in one
+            # pass - so the output sets reach the database once per block and
+            # not once per movie.
+            with self._lock:
+                self._blockDone = True
+                self.blockDoneIds.update(pending)
 
     def closeOutputStep(self):
         """ Last step: close the outputs and fail if nothing was aligned. """
@@ -387,7 +460,7 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                                       self._createOutputSet(outputName),
                                       Set.STREAM_CLOSED)
 
-        if self.inputSize and not self.alignedIds:
+        if self.inputSize and not self.alignedIds and self.stage.get() >= 6:
             raise Exception('No movie of the %d could be aligned, see the '
                             'errors above. Continue aligns them again.'
                             % self.inputSize)
@@ -400,13 +473,22 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         only place where the outputs are written, so the batches finishing out
         of order cannot race on them.
 
+        The results are collected only once a block's program has returned, and
+        then all of them at once: the movies of a block reach the database in
+        one write instead of one per movie, which is what the per-movie poll
+        used to cost. `_updateFinishedState` still runs every poll - it touches
+        no database, it only counts what is already handled.
+
         Under the protocol's lock, because the streaming loop discovers new
         movies on the input through the same sqlite connection.
         """
         super()._stepsCheck()
 
         with self._lock:
-            self._collectResults()
+            if self._blockDone:
+                self._blockDone = False
+                self._collectResults()
+
             self._updateFinishedState()
 
     def _initialize(self):
@@ -461,14 +543,30 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
             return newIds
 
     def _insertBatchSteps(self, newIds):
-        """ One step per batch of movies, all independent of each other. """
+        """ One step per batch of movies, each waiting for the previous one.
+
+        The binary of a block saturates the box by itself - eight decode
+        threads plus the jax dispatch of the transform - so a second block
+        running alongside does not share the GPU, it shares the cores, the
+        memory bandwidth and the 15 GB of RAM, and both get slower (measured:
+        the decode of a movie ran at 2.2 s alone and stretched past 11 s with
+        a second block on the same box, the two processes asked for ~17 GB
+        against 15.7 GB and the kernel spent most of the CPU on page
+        faults). The batches of a run are the same shape of work one after
+        another, so the chain costs nothing.
+        """
         batchSize = max(1, self.batchSize.get())
+        previous = getattr(self, '_lastBatchStepId', None)
 
         for start in range(0, len(newIds), batchSize):
             batch = sorted(newIds[start:start + batchSize])
-            self._insertFunctionStep(self.motionCorrectionStep, batch,
-                                     prerequisites=[],
-                                     needsGPU=self.usesGpu())
+            previous = self._insertFunctionStep(self.motionCorrectionStep,
+                                                batch,
+                                                prerequisites=[previous]
+                                                if previous else [],
+                                                needsGPU=self.usesGpu())
+
+        self._lastBatchStepId = previous
 
         self.info('Inserted %d batch step(s) for %d new movie(s).'
                   % (int(np.ceil(len(newIds) / float(batchSize))), len(newIds)))
@@ -498,6 +596,12 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                 continue
 
             self.results[movieId] = result
+            # The per-frame shift table, in the log and not in a file: this is
+            # the information MotionCor3 leaves in its per-movie Full.log, and
+            # one file per movie in the extra folder is exactly what users
+            # complain about. Same numbers the MovieAlignment and the plot
+            # carry: unbinned px, from the first frame.
+            self._logShifts(movieId, result)
 
         if newIds:
             self._publishResults()
@@ -505,8 +609,15 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
     def _updateFinishedState(self):
         """ Done when the input is closed and every movie of it has been
         published or declared impossible to align.
+
+        The timing ladder (stage < 6) writes no results by design, so for it
+        "done" is measured in the blocks that have run, not in published rows
+        - otherwise the generator would wait for rows that never come.
         """
-        handled = len(self.alignedIds) + len(self.failedIds)
+        if self.stage.get() < 6:
+            handled = len(self.blockDoneIds)
+        else:
+            handled = len(self.alignedIds) + len(self.failedIds)
         wasFinished = self.finished
         self.finished = bool(self.streamClosed and handled >= self.inputSize)
 
@@ -553,9 +664,19 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
 
         with self._lock:
             self.alignedIds.update(m.getObjId() for m in alignedMovies)
+            # The measurement lives in the database now - the aligned movie's
+            # MovieAlignment and the micrograph - so the json that carried it
+            # here is spent. Delete it: the extra folder keeps the micrograph
+            # and the plot, not a third file per movie, and a Continue finds a
+            # published movie in the output set rather than in a file on disk.
+            for m in alignedMovies:
+                fn = self._getMcResultPath(m.getObjId())
 
-        self.info('Published %d aligned movie(s) and their micrographs.'
-                  % len(alignedMovies))
+                if exists(fn):
+                    os.remove(fn)
+        # No "published N movies" line: each movie already announced itself with
+        # its shift table as it finished, and repeating the count on every poll
+        # that found something new is the noise, not the news.
 
     def _createOutputMovie(self, movie, result):
         """ The input movie carrying the alignment of its frames.
@@ -620,6 +741,12 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         is progress, so the terminal stall detector of the base stays out of
         the way while either exists.
         """
+        if self.stage.get() < 6:
+            # The timing ladder writes no results by design: there is nothing
+            # to publish, so there is no streaming work left once the blocks
+            # themselves have run.
+            return False
+
         aligning = self.insertedIds - set(self.results) - self.failedIds
 
         return bool(aligning or (set(self.results) - self.alignedIds))
@@ -646,16 +773,57 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
 
             return None
 
-    def _gainFn(self):
-        """ The gain the program divides by: the one asked for, or the one
-        the input set carries, or none.
+    def _logShifts(self, movieId, result):
+        """ The shift table of one movie, in the run log.
+
+        The motioncorr protocol leaves it in a per-movie Full.log next to the
+        micrograph; here it goes to the log, one entry per movie as it
+        finishes, so the extra folder keeps one micrograph and one plot per
+        movie and no more.
+
+        The header carries the two numbers that flag a problematic movie at a
+        glance: how far it drifted (drift) and how much of its motion the smooth
+        drift model could not fit (unmodelled). A clean movie drifts smoothly, so
+        its unmodelled motion is small; a contaminant, a dose jump or a frame the
+        model cannot straighten shows up as a large unmodelled number, and a movie
+        that used every iteration without settling is marked not converged.
         """
-        gainImage = self.gainImage.get()
+        shifts = np.asarray(result['shifts'], dtype=float)
+        first = shifts[0]
+        name = os.path.basename(result.get('filename') or str(movieId))
+        iterations = result.get('iterations') or 0
+        converged = result.get('converged', True)
+        flag = '' if converged else ', not converged'
+        lines = ['Movie %s (id %d): %d frame(s), %d iteration(s)%s, '
+                 'drift %.1f px, unmodelled %.2f px.'
+                 % (name, movieId, len(shifts), iterations, flag,
+                    result.get('driftRms', 0.0), result.get('spikeRms', 0.0)),
+                 '    global shifts, px, from the first frame:']
+        lines.extend('%6d   %10.2f   %10.2f'
+                     % (frame, x - first[0], y - first[1])
+                     for frame, (x, y) in enumerate(shifts, 1))
 
-        if gainImage is not None:
-            return gainImage.getFileName()
+        self.info('\n'.join(lines))
 
+    def _gainFn(self):
+        """ The gain the program divides by: the one the input set carries,
+        as the motioncorr protocol uses it, or none if the set has no gain.
+        """
         return self.inputMovies.get().getGain() or ''
+
+    def _ioThreads(self):
+        """ The cores the binary decodes on, from the one thread count.
+
+        The parallel section hands the run its threads (one stays with the
+        streaming generator, another with the executor, the rest work). The
+        binary is given the same number as its decode shards: one reader
+        decodes one movie at the speed of one core whatever the format, so
+        this count is how many cores the frames of the movie currently being
+        aligned are sliced over. Eight is where the measurement stops buying
+        anything back, and the shard readers are one-thread each, so the
+        binary never spins up more threads than the run was given.
+        """
+        return max(1, self.numberOfThreads.get())
 
     def _deviceArgs(self):
         """ The device part of the command line, and nothing else.
@@ -774,7 +942,8 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         if self.numberOfThreads.get() < 3:
             errors.append('Please assign at least 3 threads: one is held by '
                           'the streaming generator and another by the '
-                          'executor, the rest align batches.')
+                          'executor, the rest decode the movies of a batch '
+                          'on as many cores.')
 
         if self.inputMovies.get() is None:
             return errors

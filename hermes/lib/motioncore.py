@@ -662,25 +662,41 @@ def alignMovie(xcfFft: jnp.ndarray,
     raw = Plane.fromShape(rawShape)
     xcf = Plane.xcf(rawShape)
     binXcf = xcf.binFrom(raw)
-    shifts, _, iterations, error = alignStack(
+    rawTraj, _, iterations, error = alignStack(
         xcfFft, xcf, params,
         # the tolerance is compared where the measurement happens, which is not
         # the unit the answer is given in
         tolerance=params.tolerance / max(binXcf), chunkSize=chunkSize)
-    shifts = despikeShifts(shifts)
-    shifts = smoothShifts(shifts, SMOOTH_WEIGHT_DESPIKED)
+    # `rawTraj` is the trajectory the iterative fit produced, frame by frame,
+    # before it was made smooth. The smoothed answer is the drift model; the
+    # two measures below are read off the difference between the two, so they
+    # cost nothing but a couple of reductions over arrays already in hand.
+    smooth = despikeShifts(rawTraj)
+    smooth = smoothShifts(smooth, SMOOTH_WEIGHT_DESPIKED)
     # the second pass is wider the more frames were averaged into a group, because
     # a group of four is a smoother measurement and needs less smoothing
-    shifts = smoothShifts(shifts, min(0.9, 0.3 + 0.1 * max(1, params.group)))
-    shifts = shifts * jnp.array(binXcf, dtype=jnp.float32)
-    ref = shifts.shape[0] // 2 if params.frameRef < 0 else params.frameRef - 1
+    smooth = smoothShifts(smooth, min(0.9, 0.3 + 0.1 * max(1, params.group)))
+    binArr = jnp.array(binXcf, dtype=jnp.float32)
+    ref = smooth.shape[0] // 2 if params.frameRef < 0 else params.frameRef - 1
+    # Unmodelled motion: how far each frame sits from the smooth drift, in raw
+    # px. A clean movie drifts smoothly and this is small; a contaminant, a dose
+    # jump or a frame the model cannot fit shows up as a large spike here. This
+    # is the number that separates a usable movie from a bad one.
+    spike = (rawTraj - smooth) * binArr
+    spikeRms = float(jnp.sqrt(jnp.mean(jnp.sum(spike * spike, axis=1))))
+    # Total drift: how far the frames wander from the reference frame, in raw px.
+    drift = (smooth - smooth[ref]) * binArr
+    driftRms = float(jnp.sqrt(jnp.mean(jnp.sum(drift * drift, axis=1))))
+    converged = bool(error < params.tolerance / max(binXcf))
+    shifts = smooth * binArr
 
     return {'shifts': makeRelative(truncateDecimals(shifts), ref),
+            'driftRms': driftRms, 'spikeRms': spikeRms, 'converged': converged,
             'absolute': shifts,
             # what the frames are actually moved by, on the grid the patch stage
             # will be cut from: untruncated, because the reference straightens the
             # stack with the shifts it measured and only afterwards cuts them off
-            'xcfShifts': shifts / jnp.array(binXcf, dtype=jnp.float32),
+            'xcfShifts': shifts / binArr,
             'ref': ref, 'iterations': iterations, 'error': error,
             'plane': xcf, 'binXcf': binXcf}
 

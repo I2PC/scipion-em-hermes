@@ -71,6 +71,10 @@ def parseArgs(argv=None):
     parser.add_argument('--output-dir', required=True,
                         help='directory where one micrograph and one json per '
                              'movie are written.')
+    parser.add_argument('--mic-dtype', choices=['float16', 'float32'],
+                        default='float16',
+                        help='precision of the output micrographs (default: '
+                             '%(default)s).')
     # the device, decided before jax is imported (see main)
     parser.add_argument('--device', choices=['auto', 'gpu', 'cpu'],
                         default='auto',
@@ -131,12 +135,21 @@ def parseArgs(argv=None):
                         help='subframes of an EER movie grouped into one '
                              'fraction (default: %(default)s).')
     parser.add_argument('--workers', type=int, default=DEFAULT_WORKERS,
-                        help='IO threads of the batched reader '
-                             '(default: %(default)s).')
+                        help='cores the frames of a movie are decoded on: the '
+                             'reader slices the frame range over this many '
+                             'readers and threads (default: %(default)s).')
     parser.add_argument('--memory-budget-mb', type=int,
                         default=DEFAULT_MEMORY_BUDGET_MB,
                         help='pixels kept in flight by the batched reader '
                              '(default: %(default)s MB).')
+    parser.add_argument('--stage', type=int, choices=(1, 2, 3, 4, 5, 6),
+                        default=6,
+                        help='stop the pipeline after this stage: 1 decode, '
+                             '2 +fft and upload, 3 +global alignment, 4 +patch '
+                             'alignment, 5 +sum, 6 +write the outputs '
+                             '(default: %(default)s). Below 6 nothing is '
+                             'written; the mean wall and CPU time of every '
+                             'stage that ran is printed at the end.')
     parser.add_argument('--overwrite', action='store_true',
                         help='align again the movies that already have a '
                              'result.')
@@ -224,12 +237,21 @@ def loadGain(path):
         return np.asarray(mrc.data, dtype=np.float32)
 
 
-def writeMrc(path, image, pixelSize):
+def writeMrc(path, image, pixelSize, dtype='float32'):
+    """ The corrected micrograph on disk.
+
+    Half precision by default: the micrograph is a sum of tens of frames whose
+    useful range is nowhere near the three extra digits of a float32, and half
+    the file is half the output directory. mrcfile writes float16 as MRC mode
+    12, which xmipp reads back as its own half type, so the viewer and every
+    downstream protocol are unaffected; float32 is offered for the consumers
+    that insist on it.
+    """
     import mrcfile
     import numpy as np
 
     with mrcfile.new(path, overwrite=True) as mrc:
-        mrc.set_data(np.asarray(image).astype(np.float32))
+        mrc.set_data(np.asarray(image).astype(dtype))
         mrc.voxel_size = (pixelSize, pixelSize, 1.0)
 
 
@@ -258,34 +280,56 @@ def writePlot(path, shifts, pixelSize):
     plt.close(fig)
 
 
-def _prefetchBatches(reader, path, frames, gain=None, depth=2):
-    """ Decode, gain-correct and stack the movie on a side thread.
+def _prefetchBatches(reader, path, frames, gain=None, shards=1):
+    """ Decode, gain-correct and stack the movie on side threads.
 
-    The reader hands back a chunk only once its worker pool has decoded it, so
-    pulling it on the main thread leaves the GPU idle while the next chunk is
-    decoded - the decode and the transform run end to end, not together. This
-    runs the pull, and the numpy conversion, gain division and stack that go
-    with it (all CPU work that releases the GIL), on a background thread and
-    passes finished batches through a small queue, so the GPU transform of one
-    chunk overlaps the decode of the next. The queue is bounded, so the pipeline
-    never holds more than `depth` chunks of the movie in flight.
+    Two kinds of parallelism, because the movie is decoded on the side and
+    decoded on many cores:
 
-    The gain is divided here rather than on the device on purpose: it is a whole
-    chunk elementwise op, and doing it on the producer hides it under the GPU
-    for free, whereas a device copy of the corrected chunk is another ~100 MB on
-    a card that is already carrying the raw transform of the chunk being aligned.
+    * The reader hands back a chunk only once it has decoded it, so pulling it
+      on the main thread leaves the GPU idle while the next chunk is decoded -
+      the decode and the transform run end to end, not together. The work
+      therefore runs on background threads and passes finished batches through
+      a queue, so the GPU transform of one chunk overlaps the decode of the
+      next.
+    * One reader decodes one movie at the speed of one core, whatever the
+      format (a TIFF costs 5.4 s of LZW that falls to 1.4 s when its frames
+      are split over eight readers; MRC and EER fall by the same factor).
+      So the frame range is sliced and each shard gets a reader of its own
+      (`newShardWorker`) and a thread, and the chunks arrive in whatever
+      order their shards finish - the caller places them by frame number.
+
+    The gain is divided on the shard threads rather than on the device on
+    purpose: it is a whole chunk elementwise op, and doing it on the producer
+    hides it under the GPU for free, whereas a device copy of the corrected
+    chunk is another ~100 MB on a card that is already carrying the raw
+    transform of the chunk being aligned.
+
+    The queue is bounded by the number of shards, and every shard reader
+    carries a slice of the memory budget, so the pipeline holds no more of
+    the movie in flight than a single producer would.
     """
     import queue
     import threading
 
     import numpy as np
 
-    q = queue.Queue(maxsize=depth)
+    frames = list(frames)
+    if shards <= 1 or len(frames) == 1:
+        ranges = [frames]
+        workers = [reader]
+    else:
+        per = (len(frames) + shards - 1) // shards
+        ranges = [frames[i * per:(i + 1) * per] for i in range(shards)]
+        ranges = [r for r in ranges if r]
+        workers = [reader.newShardWorker(len(ranges)) for _ in ranges]
+
+    q = queue.Queue(maxsize=len(ranges) + 1)
     stop = threading.Event()
 
-    def produce():
+    def produce(worker, sub):
         try:
-            for _frames, buffer in reader.iterFrames(path, frames):
+            for subFrames, buffer in worker.iterFrames(path, sub):
                 if stop.is_set():
                     return
                 batch = np.stack([frame / gain if gain is not None else frame
@@ -294,10 +338,10 @@ def _prefetchBatches(reader, path, frames, gain=None, depth=2):
                 # put with a timeout, not forever: if the consumer has gone away
                 # (it raised, the movie was interrupted) the producer must be
                 # able to notice and leave, or it would sit on a full queue
-                # driving the shared reader while the next movie started its own.
+                # decoding a movie nobody is aligning any more.
                 while not stop.is_set():
                     try:
-                        q.put(batch, timeout=0.1)
+                        q.put((int(subFrames[0]), batch), timeout=0.1)
                         break
                     except queue.Full:
                         pass
@@ -305,49 +349,77 @@ def _prefetchBatches(reader, path, frames, gain=None, depth=2):
             try:
                 q.put(exc, timeout=1.0)
             except queue.Full:
-                pass
-            return
+                # The consumer is busy draining, it will make room; if even
+                # this fails the exception is lost, but the frame count check
+                # in the consumer will notice the shard that never delivered.
+                try:
+                    q.put(exc, timeout=5.0)
+                except queue.Full:
+                    pass
         while not stop.is_set():
             try:
-                q.put(None, timeout=0.1)
+                q.put(None, timeout=0.1)  # one sentinel per shard, always
                 break
             except queue.Full:
                 pass
 
-    thread = threading.Thread(target=produce, daemon=True)
-    thread.start()
+    threads = [threading.Thread(target=produce, args=(w, r), daemon=True)
+               for w, r in zip(workers, ranges)]
+    for thread in threads:
+        thread.start()
     try:
-        while True:
+        done = 0
+        while done < len(threads):
             item = q.get()
             if item is None:
-                break
+                done += 1
+                continue
             if isinstance(item, BaseException):
                 raise item
             yield item
     finally:
-        # On a normal finish the producer is already done; on an early exit tell
-        # it to stop and drain whatever it left, so the reader is free for the
-        # next movie and no second producer ever shares it.
+        # On a normal finish the producers are already done; on an early exit
+        # tell them to stop and drain whatever they left, so no second producer
+        # ever shares a shard reader and no decoded chunk is held by the queue
+        # of a movie that is over.
         stop.set()
         while not q.empty():
             try:
                 q.get_nowait()
             except queue.Empty:
                 break
-        thread.join(timeout=5.0)
+        for thread in threads:
+            thread.join(timeout=5.0)
 
 
-def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir):
+def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
+               micDtype='float32', shards=1, stage=6, timings=None):
     """ The aligned micrograph and the measurement of one movie.
 
     Returns (micrographName, resultDict) where resultDict holds the shifts and
     the numbers the protocol needs to build its outputs.
+
+    `stage` cuts the pipeline after the given step (see --stage) and `timings`
+    collects (name, wall, cpu) per step: the ladder the speed work is measured
+    on, because the question "which stage is heavier than MotionCor3's" has to
+    be answered with the box in the state it is in, not with the box as we
+    wish it were. Below stage 6 nothing is written and the name is None.
     """
+    import time
+
     import jax
     import jax.numpy as jnp
     import numpy as np
 
     from hermes.lib import motioncore as mc
+
+    def mark(name, t0):
+        if timings is not None:
+            timings.append((name, time.perf_counter() - t0[0],
+                            time.process_time() - t0[1]))
+
+    def now():
+        return (time.perf_counter(), time.process_time())
 
     global B_FACTOR_PATCH
     mc.B_FACTOR_PATCH = B_FACTOR_PATCH
@@ -370,10 +442,12 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir):
     # than any kernel. The output crop is only wanted by the path that sums it
     # (the global-only one); the patch stage never reads it, so it is not even
     # computed or stored when patches are on.
-    needOut = not params.hasPatches
+    needOut = stage >= 2 and not params.hasPatches
     planes = (xcf, out) if needOut else (xcf,)
-    xcfHost = np.empty((nFrames,) + xcf.cmp, dtype=np.complex64)
-    outHost = np.empty((nFrames,) + out.cmp, dtype=np.complex64) if needOut else None
+    xcfHost = (np.empty((nFrames,) + xcf.cmp, dtype=np.complex64)
+               if stage >= 2 else None)
+    outHost = (np.empty((nFrames,) + out.cmp, dtype=np.complex64)
+               if needOut else None)
 
     gainT = gain
 
@@ -385,34 +459,64 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir):
         elif gainFlip == 2:
             gainT = np.flipud(gain)
 
-    # The decode, the gain and the stack happen on a side thread (see
-    # _prefetchBatches) so they overlap the GPU transform instead of queueing in
-    # front of it; the batches arrive already corrected and ready to upload.
-    # Depth 1, not 2: one batch ahead hides the decode under the transform, and
-    # the second ahead buys nothing (the transform is the faster of the two)
-    # while it holds a further ~450 MB of decoded movie in the queue - the
-    # difference, on a box near its memory limit, between staying in RAM and
-    # starting to swap. Each chunk's crop is written straight into its slice
-    # of the preallocated grid.
+    # The decode, the gain and the stack happen on shard threads (see
+    # _prefetchBatches) so they overlap the GPU transform instead of queueing
+    # in front of it, and they overlap each other: the frames of the movie are
+    # decoded on `shards` readers at once. The batches arrive in shard order,
+    # not frame order, so each one is written at the row of its first frame
+    # instead of appended.
+    #
+    # The load and the transform are deliberately ONE timed step: they are
+    # pipelined, so their honest cost together is the wall of the loop, not the
+    # sum of their separate costs. Stage 1 runs the loop empty (decode, gain,
+    # stack, no GPU) and that is the load measured alone.
+    t0 = now()
     row = 0
 
-    for batch in _prefetchBatches(reader, path, frames, gainT, depth=1):
+    for first, batch in _prefetchBatches(reader, path, frames, gainT,
+                                         shards=shards):
+        if stage < 2:
+            continue
         crops = mc.fftAndCrop(batch, *planes)
         xcfPart = crops[0]
         n = xcfPart.shape[0]
-        xcfHost[row:row + n] = np.asarray(xcfPart)
+        xcfHost[first - 1:first - 1 + n] = np.asarray(xcfPart)
 
         if needOut:
-            outHost[row:row + n] = np.asarray(crops[1])
+            outHost[first - 1:first - 1 + n] = np.asarray(crops[1])
 
         row += n
 
-    xcfFft = jnp.asarray(xcfHost)
+    if stage >= 2 and row != nFrames:
+        raise RuntimeError('the decoder delivered %d of %d frames.'
+                           % (row, nFrames))
 
+    mark('load' if stage < 2 else 'load+fft', t0)
+
+    if stage < 2:
+        return None, {'nFrames': nFrames, 'error': None}
+
+    t0 = now()
+    xcfFft = jnp.asarray(xcfHost)
+    jax.block_until_ready(xcfFft)
+    xcfHost = None
+    mark('upload', t0)
+
+    if stage < 3:
+        return None, {'nFrames': nFrames, 'error': None}
+
+    t0 = now()
     result = mc.alignMovie(xcfFft, shape, params)
     jax.block_until_ready(result['shifts'])
+    mark('align', t0)
+
+    if stage < 4:
+        return None, {'nFrames': nFrames, 'error': None}
+
+    image = None
 
     if params.hasPatches:
+        t0 = now()
         framesReal = mc.realStack(xcfFft, xcf, result['xcfShifts'])
         # the patch stage works on the straightened real stack; the transform it
         # came from is another 900 MB it does not need to carry
@@ -421,21 +525,40 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir):
         patch = mc.relativePatchShifts(
             mc.patchShifts(framesReal, grid, params, result['binXcf']))
         bad = mc.badPatches(patch, grid)
-        image = mc.patchSum(framesReal, patch, grid, out, shape, bad)
+        mark('patchAlign', t0)
+
+        if stage >= 5:
+            t0 = now()
+            image = mc.patchSum(framesReal, patch, grid, out, shape, bad)
     else:
-        image = mc.alignedSum(jnp.asarray(outHost), result['shifts'], out, shape)
+        if stage >= 5:
+            t0 = now()
+            image = mc.alignedSum(jnp.asarray(outHost), result['shifts'], out,
+                                  shape)
+
+    if stage < 5:
+        return None, {'nFrames': nFrames, 'error': None}
 
     jax.block_until_ready(image)
+    mark('sum', t0)
 
+    if stage < 6:
+        return None, {'nFrames': nFrames, 'error': None}
+
+    t0 = now()
     root = os.path.basename(path).rsplit('.', 1)[0]
     writeMrc(os.path.join(outDir, root + MC_MIC_SUFFIX), image,
-             params.pixelSize * params.binFactor)
+             params.pixelSize * params.binFactor, micDtype)
     writePlot(os.path.join(outDir, root + MC_PLOT_SUFFIX),
               np.asarray(result['shifts']), params.pixelSize * params.binFactor)
+    mark('write', t0)
 
     return os.path.basename(root + MC_MIC_SUFFIX), {
         'nFrames': nFrames,
         'shifts': np.asarray(result['shifts']).tolist(),
+        'driftRms': float(result['driftRms']),
+        'spikeRms': float(result['spikeRms']),
+        'converged': bool(result['converged']),
         'ref': int(result.get('ref') or 0),
         'iterations': int(result['iterations']),
         'outShape': [int(out.ny), int(out.nx)],
@@ -513,6 +636,7 @@ def main(argv=None):
     reader = buildReader(args, cache=len(todo))
     gain = loadGain(args.gain)
     aligned = 0
+    timings = []
 
     for entry in todo:
         base = {'id': int(entry['id']),
@@ -527,12 +651,14 @@ def main(argv=None):
         try:
             micName, result = alignMovie(entry, reader, gain, args.gain_rot,
                                          args.gain_flip, params,
-                                         args.output_dir)
+                                         args.output_dir, args.mic_dtype,
+                                         shards=args.workers, stage=args.stage,
+                                         timings=timings)
             base.update(result)
             base['micrograph'] = micName
             aligned += 1
 
-            if args.verbose:
+            if args.verbose and args.stage >= 6:
                 print('movie_%06d aligned in %d iteration(s), %d frame(s)'
                       % (int(entry['id']), result['iterations'],
                          result['nFrames']))
@@ -544,11 +670,35 @@ def main(argv=None):
             if args.verbose:
                 traceback.print_exc()
 
-        writeResult(args.output_dir, entry['id'], base)
+        if args.stage >= 6:
+            writeResult(args.output_dir, entry['id'], base)
 
-    print('hermes: aligned %d movie(s), %d failed, %d already done, '
-          'device=%s.' % (aligned, len(todo) - aligned, skipped,
-                          args.device))
+    if timings:
+        # The stage ladder (see --stage): mean wall and mean CPU time of every
+        # step that ran, over the movies of the block, with the load the block
+        # saw - a timing without its load is an anecdote.
+        agg = {}
+
+        for name, wall, cpu in timings:
+            a = agg.setdefault(name, [0.0, 0.0, 0])
+            a[0] += wall
+            a[1] += cpu
+            a[2] += 1
+
+        print('hermes: stage timings over %d movie(s), load %s:'
+              % (len(todo), ' '.join('%.1f' % l for l in os.getloadavg())))
+
+        for name, (wall, cpu, n) in agg.items():
+            print('  %-9s wall %6.2f s   cpu %6.2f s' % (name, wall / n,
+                                                         cpu / n))
+
+    if args.stage >= 6:
+        print('hermes: aligned %d movie(s), %d failed, %d already done, '
+              'device=%s.' % (aligned, len(todo) - aligned, skipped,
+                              args.device))
+    else:
+        print('hermes: stage %d ran on %d movie(s), %d failed, nothing '
+              'written.' % (args.stage, aligned, len(todo) - aligned))
 
     return 0 if aligned else 1
 
