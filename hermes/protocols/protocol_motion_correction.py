@@ -697,7 +697,15 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         return movie
 
     def _createOutputMicrograph(self, movie, result):
-        """ The aligned, summed movie as a micrograph of the run. """
+        """ The aligned, summed movie as a micrograph of the run.
+
+        The two numbers that say whether the movie was worth aligning - its
+        drift and its unmodelled motion - go in the label and the comment,
+        the two standard free fields every object has and the flat database
+        of the project stores and shows for every row: two columns of the
+        set's table, without a new object class, which the flat mapper would
+        not resolve.
+        """
         micFn = os.path.join(self._getMcPath(), result['micrograph'])
         mic = Micrograph()
         # The id of the movie, so a downstream protocol finds the
@@ -706,6 +714,9 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         mic.setMicName(movie.getMicName())
         mic.setFileName(micFn)
         mic.setSamplingRate(float(result['micSamplingRate']))
+        mic.setObjLabel('drift %.1f px' % result.get('driftRms', 0.0))
+        mic.setObjComment('unmodelled %.2f px'
+                          % result.get('spikeRms', 0.0))
         mic.plotGlobal = Image(
             location=os.path.join(self._getMcPath(),
                                   removeBaseExt(os.path.basename(

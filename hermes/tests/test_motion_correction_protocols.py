@@ -166,6 +166,11 @@ class TestMotionCorrection(BaseTest):
             self.assertTrue(mic.plotGlobal.getFileName()
                             and os.path.exists(mic.plotGlobal.getFileName()))
 
+            # The label and the comment carry the alignment summary: the
+            # drift and the unmodelled motion of the movie, in pixels.
+            self.assertIn('drift', mic.getObjLabel())
+            self.assertIn('unmodelled', mic.getObjComment())
+
     def test_the_patch_stage_also_produces(self):
         prot = self.runCorrection(patchX=2, patchY=2)
         self.assertEqual(prot.outputMicrographs.getSize(), len(TRAJECTORIES))

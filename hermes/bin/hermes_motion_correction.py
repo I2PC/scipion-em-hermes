@@ -257,6 +257,12 @@ def writeMrc(path, image, pixelSize, dtype='float32'):
 
 def writePlot(path, shifts, pixelSize):
     """ The shift trajectory: the one picture that says what the alignment did.
+
+    Anchored on the first frame, the way MotionCor3 plots it: the first frame
+    sits at (0,0) and every other frame shows how far it wandered from there.
+    The trajectory the sum uses is anchored on the reference frame instead,
+    because that is where the corrected micrograph sits - but the picture is
+    about the wander, and the wander starts where the movie started.
     """
     try:
         import matplotlib
@@ -266,11 +272,14 @@ def writePlot(path, shifts, pixelSize):
         return  # a missing plotter is not a reason to fail an alignment
 
     import numpy as np
-    shifts = np.asarray(shifts)
+    shifts = np.asarray(shifts) - np.asarray(shifts)[0]
     angstrom = pixelSize * 10.0
     fig, ax = plt.subplots(figsize=(5, 4))
     ax.plot(shifts[:, 0] * angstrom, shifts[:, 1] * angstrom,
             marker='.', markersize=2, linewidth=0.7)
+    ax.plot(0, 0, marker='+', color='r', markersize=6, mew=1.2,
+            label='frame 1')
+    ax.legend(frameon=False)
     ax.set_xlabel('x (A)')
     ax.set_ylabel('y (A)')
     ax.set_title('global shift trajectory')
@@ -413,13 +422,29 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
 
     from hermes.lib import motioncore as mc
 
-    def mark(name, t0):
-        if timings is not None:
-            timings.append((name, time.perf_counter() - t0[0],
-                            time.process_time() - t0[1]))
+    def _stamp(t):
+        return time.strftime('%H:%M:%S', time.localtime(t))
 
     def now():
-        return (time.perf_counter(), time.process_time())
+        # perf for the wall, process for the CPU, the clock for the stamps.
+        return (time.perf_counter(), time.process_time(), time.time())
+
+    def begin(name):
+        t = now()
+        # The start, as it happens: watching a run means knowing which step a
+        # movie is in now, and the log is where that is seen.
+        if timings is not None:
+            print('hermes: movie %s  [%s]  %s start'
+                  % (entry['id'], _stamp(t[2]), name), flush=True)
+        return t
+
+    def mark(name, t0):
+        wall = time.perf_counter() - t0[0]
+        if timings is not None:
+            timings.append((name, wall, time.process_time() - t0[1]))
+            print('hermes: movie %s  [%s]  %s %5.2f s'
+                  % (entry['id'], _stamp(time.time()), name, wall),
+                  flush=True)
 
     global B_FACTOR_PATCH
     mc.B_FACTOR_PATCH = B_FACTOR_PATCH
@@ -470,7 +495,8 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
     # pipelined, so their honest cost together is the wall of the loop, not the
     # sum of their separate costs. Stage 1 runs the loop empty (decode, gain,
     # stack, no GPU) and that is the load measured alone.
-    t0 = now()
+    loadName = 'load' if stage < 2 else 'load+fft'
+    t0 = begin(loadName)
     row = 0
 
     for first, batch in _prefetchBatches(reader, path, frames, gainT,
@@ -491,12 +517,12 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
         raise RuntimeError('the decoder delivered %d of %d frames.'
                            % (row, nFrames))
 
-    mark('load' if stage < 2 else 'load+fft', t0)
+    mark(loadName, t0)
 
     if stage < 2:
         return None, {'nFrames': nFrames, 'error': None}
 
-    t0 = now()
+    t0 = begin('upload')
     xcfFft = jnp.asarray(xcfHost)
     jax.block_until_ready(xcfFft)
     xcfHost = None
@@ -505,7 +531,7 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
     if stage < 3:
         return None, {'nFrames': nFrames, 'error': None}
 
-    t0 = now()
+    t0 = begin('align')
     result = mc.alignMovie(xcfFft, shape, params)
     jax.block_until_ready(result['shifts'])
     mark('align', t0)
@@ -516,7 +542,7 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
     image = None
 
     if params.hasPatches:
-        t0 = now()
+        t0 = begin('patchAlign')
         framesReal = mc.realStack(xcfFft, xcf, result['xcfShifts'])
         # the patch stage works on the straightened real stack; the transform it
         # came from is another 900 MB it does not need to carry
@@ -528,11 +554,11 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
         mark('patchAlign', t0)
 
         if stage >= 5:
-            t0 = now()
+            t0 = begin('sum')
             image = mc.patchSum(framesReal, patch, grid, out, shape, bad)
     else:
         if stage >= 5:
-            t0 = now()
+            t0 = begin('sum')
             image = mc.alignedSum(jnp.asarray(outHost), result['shifts'], out,
                                   shape)
 
@@ -545,7 +571,7 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
     if stage < 6:
         return None, {'nFrames': nFrames, 'error': None}
 
-    t0 = now()
+    t0 = begin('write')
     root = os.path.basename(path).rsplit('.', 1)[0]
     writeMrc(os.path.join(outDir, root + MC_MIC_SUFFIX), image,
              params.pixelSize * params.binFactor, micDtype)
@@ -648,6 +674,7 @@ def main(argv=None):
                 'outShape': None, 'micrograph': None,
                 'error': None, 'reader': reader.name}
 
+        stageStart = len(timings)
         try:
             micName, result = alignMovie(entry, reader, gain, args.gain_rot,
                                          args.gain_flip, params,
@@ -657,6 +684,15 @@ def main(argv=None):
             base.update(result)
             base['micrograph'] = micName
             aligned += 1
+
+            # Each step already printed its start and finish as it ran; this is
+            # the one-line total for the movie, so a slow movie stands out in
+            # the log without adding up the lines above it by hand.
+            steps = timings[stageStart:]
+            if steps:
+                total = sum(w for _n, w, _c in steps)
+                print('hermes: movie %s total %.2f s'
+                      % (entry['id'], total), flush=True)
 
             if args.verbose and args.stage >= 6:
                 print('movie_%06d aligned in %d iteration(s), %d frame(s)'
