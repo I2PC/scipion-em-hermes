@@ -164,6 +164,15 @@ def parseArgs(argv=None):
     parser.add_argument('--eer-frames', type=int, default=DEFAULT_EER_FRAMES,
                         help='subframes of an EER movie grouped into one '
                              'fraction (default: %(default)s).')
+    parser.add_argument('--eer-upsampling', type=int, choices=(1, 2, 4),
+                        default=1,
+                        help='render the events of an EER movie onto a grid '
+                             'this many times finer than the detector '
+                             '(MotionCor3 -EerSampling); the frames arrive '
+                             'larger and their pixel is this many times '
+                             'smaller. Files whose events are placed coarser '
+                             'than that are rendered at the finest factor '
+                             'they support.')
     parser.add_argument('--workers', type=int, default=DEFAULT_WORKERS,
                         help='cores the frames of a movie are decoded on: the '
                              'reader slices the frame range over this many '
@@ -513,6 +522,10 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
     outHost = (np.empty((nFrames,) + out.cmp, dtype=np.complex64)
                if needOut else None)
 
+    # 1 unless this is an EER rendered finer than its detector (see
+    # --eer-upsampling): the frames are this many times larger, their pixel
+    # this many times smaller.
+    eerFactor = reader.eerFactorOf(path)
     gainT = gain
 
     if gain is not None:
@@ -522,6 +535,18 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
             gainT = np.fliplr(gain)
         elif gainFlip == 2:
             gainT = np.flipud(gain)
+        # An upsampled EER renders each detector pixel as a block of frames
+        # pixels; the gain belongs to the detector pixel, so it grows the
+        # same way - a nearest-neighbour repeat, no interpolation invented.
+        if eerFactor > 1 and gainT.shape != shape:
+            if gainT.shape[0] * eerFactor == shape[0]:
+                gainT = np.repeat(np.repeat(gainT, eerFactor, axis=0),
+                                  eerFactor, axis=1)
+            else:
+                raise ValueError(
+                    'the gain reference (%s) does not match the frames (%s) '
+                    'of the upsampled movie %s'
+                    % (gainT.shape, shape, os.path.basename(path)))
 
     # The decode, the gain and the stack happen on shard threads (see
     # _prefetchBatches) so they overlap the GPU transform instead of queueing
@@ -583,8 +608,17 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
     # the voltage, together with the pixel size. A missing one skips it, as
     # the reference does. It only changes the summed micrographs, never the
     # alignment, which runs on the unweighted frames.
-    hasDose = (params.dosePerFrame > 0 and params.kV > 0
-               and params.pixelSize > 0)
+    dosePerFrame = params.dosePerFrame
+
+    if isEer(path) and dosePerFrame > 0:
+        # The acquisition's dose is per detector frame; a fraction of the
+        # movie gathers several of them, and it is the fraction that ages.
+        hwFrames = reader.hwFramesOf(path)
+
+        if hwFrames and hwFrames > nFrames:
+            dosePerFrame *= hwFrames / float(nFrames)
+
+    hasDose = (dosePerFrame > 0 and params.kV > 0 and params.pixelSize > 0)
 
     if params.hasPatches:
         t0 = begin('patchAlign')
@@ -604,7 +638,7 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
             # so the two commute: weight the straightened stack, then sum
             framesReal = mc.doseWeightedStack(framesReal, xcf, shape,
                                               params.pixelSize,
-                                              params.dosePerFrame, params.kV)
+                                              dosePerFrame, params.kV)
 
         if stage >= 5:
             t0 = begin('sum')
@@ -618,7 +652,7 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
             if hasDose:
                 weights = jnp.asarray(
                     mc.doseWeights(np.arange(nFrames), nFrames, out, shape,
-                                   params.pixelSize, params.dosePerFrame,
+                                   params.pixelSize, dosePerFrame,
                                    params.kV))
 
             summed = mc.alignedSum(jnp.asarray(outHost), result['shifts'],
@@ -714,6 +748,7 @@ def buildReader(args, cache=None):
     kwargs = {'eerFrames': args.eer_frames,
               'workers': args.workers,
               'cache': cache,
+              'eerUpsampling': args.eer_upsampling,
               'memoryBudgetMb': args.memory_budget_mb}
 
     try:
@@ -770,8 +805,23 @@ def main(argv=None):
     B_FACTOR_PATCH = args.b_factor_patch
 
     from hermes.lib import motioncore as mc
+    # The reader keeps its default cache of two open files: the movies of a
+    # block are read one after another, and a cached reader pins its whole
+    # file (a TIFF is mmapped), so a cache sized to the block held the block
+    # in memory (measured: the RSS floor rose one file per movie).
+    reader = buildReader(args)
+    # An upsampled EER delivers frames whose pixel is the factor times finer
+    # than the sampling rate the set declares, and the alignment, the dose
+    # filter and the header all work in that pixel. The block is one format
+    # and one sampling (as every Scipion set); entries[0] speaks for it, as
+    # it already did for the pixel size.
+    pixIn = float(entries[0]['samplingRate'])
+
+    if args.eer_upsampling > 1 and isEer(entries[0]['filename']):
+        pixIn /= reader.eerFactorOf(entries[0]['filename'])
+
     params = mc.MotionParams(
-        pixelSize=float(entries[0]['samplingRate']),
+        pixelSize=pixIn,
         binFactor=args.bin_factor, tolerance=args.tol, group=args.group,
         groupLocal=args.group_local, patches=tuple(args.patch),
         patchOverlap=args.patch_overlap,
@@ -781,7 +831,6 @@ def main(argv=None):
         splitEvenOdd=args.split_even_odd,
         dosePerFrame=args.dose_per_frame, kV=args.kv)
 
-    reader = buildReader(args, cache=len(todo))
     gain = loadGain(args.gain)
     aligned = 0
     timings = []
@@ -796,8 +845,12 @@ def main(argv=None):
                 'filename': entry['filename'],
                 'samplingRate': float(entry['samplingRate']),
                 'binFactor': args.bin_factor,
+                # the pixel the micrograph on disk really has: binned, mag
+                # resampled, and for an upsampled EER finer by the factor its
+                # events were rendered at (MotionCor3's GetFinalPixelSize).
                 'micSamplingRate': float(entry['samplingRate'])
-                * args.bin_factor / pixScale,
+                * args.bin_factor / pixScale
+                / reader.eerFactorOf(entry['filename']),
                 'nFrames': 0, 'shifts': None, 'ref': None, 'iterations': None,
                 'outShape': None, 'micrograph': None,
                 'error': None, 'reader': reader.name}

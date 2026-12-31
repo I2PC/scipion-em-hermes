@@ -15,7 +15,10 @@
  dictionary, and both were wrong once.
 """
 import importlib.util
+import os
 import unittest
+
+import numpy as np
 
 from ..lib.readers import FrameMeans, FrameRequest, VitrioFrameReader
 
@@ -223,6 +226,66 @@ class TestInspectingIsCached(unittest.TestCase):
             self.assertIsInstance(readers, ImageReaderProvider)
         finally:
             del reader
+
+
+class TestEerUpsampling(unittest.TestCase):
+    """ Rendering the events finer than the detector (MotionCor3 -EerSampling).
+
+    The movies are the two synthetic EER files of vitrio's test assets (made
+    with its make_eer_assets.py, checked in here): rle7 places its events 4
+    quanta per detector pixel deep, rle6 only 2 - enough to exercise both the
+    rendering and the clamp.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if not NEEDS_VITRIO:
+            raise unittest.SkipTest('the EER reader needs vitrio')
+        cls.dir = os.path.join(os.path.dirname(__file__), 'data')
+
+    def _frames(self, reader, path, numbers):
+        out = {}
+        for chunk, buf in reader.iterFrames(path, numbers):
+            for k, frame in enumerate(chunk):
+                out[frame] = buf[k].copy()
+        return out
+
+    def test_the_frames_land_on_the_grid_asked_for(self):
+        path = os.path.join(self.dir, 'movie_rle7.eer')  # detector 6x8
+        reader = VitrioFrameReader(eerFrames=4, eerUpsampling=2)
+        self.assertEqual(reader.imageShape(path), (12, 16))
+        self.assertEqual(reader.eerFactorOf(path), 2)
+        self.assertEqual(reader.numberOfFrames(path), 4)
+        self.assertEqual(reader.hwFramesOf(path), 4)
+        # the 1x path is untouched: same frames, detector grid, same counts
+        plain = VitrioFrameReader(eerFrames=4)
+        self.assertEqual(plain.imageShape(path), (6, 8))
+        self.assertEqual(plain.eerFactorOf(path), 1)
+
+    def test_binning_the_fine_frames_reproduces_the_coarse(self):
+        # a rendered pixel is a whole number of quanta, so summing the blocks
+        # of a fine frame must give the coarse frame back exactly - the
+        # upsampled path is the same counting, only with a finer net
+        path = os.path.join(self.dir, 'movie_rle7.eer')
+        fine = self._frames(VitrioFrameReader(eerFrames=4, eerUpsampling=2),
+                            path, [1, 2, 3, 4])
+        coarse = self._frames(VitrioFrameReader(eerFrames=4), path,
+                              [1, 2, 3, 4])
+        for frame in coarse:
+            np.testing.assert_array_equal(
+                fine[frame].reshape(6, 2, 8, 2).sum(axis=(1, 3)),
+                coarse[frame])
+
+    def test_a_coarse_file_gets_the_finest_factor_it_supports(self):
+        # rle6 places events 2 quanta per pixel: 4x is not in there, 2x is
+        path = os.path.join(self.dir, 'movie_rle6.eer')  # detector 8x16
+        reader = VitrioFrameReader(eerFrames=3, eerUpsampling=4)
+        self.assertEqual(reader.eerFactorOf(path), 2)
+        self.assertEqual(reader.imageShape(path), (16, 32))
+
+    def test_the_factor_reaches_the_shards(self):
+        reader = VitrioFrameReader(eerFrames=4, eerUpsampling=2)
+        self.assertEqual(reader.newShardWorker(4).eerUpsampling, 2)
 
 
 if __name__ == '__main__':

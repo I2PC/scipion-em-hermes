@@ -362,6 +362,20 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                       validators=[params.GT(0, 'Must be greater than zero.')],
                       help='EER movies store subframes, which are grouped into '
                            'this number of frames before being read.')
+        form.addParam('eerUpsample', params.EnumParam, default=0,
+                      choices=['1x', '2x', '4x'],
+                      display=params.EnumParam.DISPLAY_HLIST,
+                      label='EER upsampling',
+                      condition=eerCondition,
+                      help='EER events are stored with a sub-pixel position, '
+                           'finer than a detector pixel. Rendering them onto a '
+                           'grid 2x or 4x finer (MotionCor3 -EerSampling) '
+                           'recovers that resolution: the frames are larger, '
+                           'their pixel F times smaller, and so is the output '
+                           'micrograph. A file whose events are placed coarser '
+                           'than the asked factor is rendered at the finest it '
+                           'supports. The frames grow F times on each axis, so '
+                           'so does the cost of reading and aligning them.')
 
         form.addSection(label='Mag. correction')
         form.addParam('doMagCor', params.BooleanParam, default=False,
@@ -477,7 +491,7 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         args = '"%s" --manifest "%s" --output-dir "%s" --reader %s ' \
                '--bin-factor %g --tol %g --group %d --group-local %d ' \
                '--patch %d %d --patch-overlap %d --iterations %d ' \
-               '--b-factor %g --eer-frames %d --workers %d ' \
+               '--b-factor %g --eer-frames %d --eer-upsampling %d --workers %d ' \
                '--memory-budget-mb %d --mic-dtype %s --stage %d ' \
                '--gain "%s" --gain-rot %d --gain-flip %d %s' \
                % (script, os.path.abspath(manifestFn),
@@ -487,7 +501,8 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                   self.patchX.get(), self.patchY.get(),
                   self.patchOverlap.get(),
                   self.iterations.get(), self.bFactor.get(),
-                  self.nFrames.get(), self._ioThreads(),
+                  self.nFrames.get(), 2 ** self.eerUpsample.get(),
+                  self._ioThreads(),
                   self.memoryBudget.get(),
                   OUTPUT_DTYPES[self.micPrecision.get()], self.stage.get(),
                   self._gainFn(),

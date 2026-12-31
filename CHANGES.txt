@@ -274,6 +274,20 @@
   major axis, never of the frames or the shifts - with the output pixel size
   divided by the larger scale factor, as its header says. Equal scales (the
   default) leave it a no-op.
+* EER upsampling (eerUpsample in the EER section): MotionCor3's -EerSampling.
+  EER files store each event with a sub-pixel position, finer than a detector
+  pixel, and MotionCor3 recovers that resolution by rendering the events onto
+  a 2x or 4x finer grid - the frames grow F times on each axis and their pixel
+  (and the output micrograph's) is F times smaller. hermes does the same from
+  the event timeline: the reader counts the events of each fraction per
+  rendered pixel (a histogram of position/quanta-per-pixel, which is exactly
+  the reference's counting), so the 1x, 2x and 4x renders are the same
+  histogram at three net sizes - binning a 4x frame by 4 gives the 1x frame
+  back exactly, which the unit test checks. A file whose events are placed
+  coarser than the asked factor (MotionCor3's 2-bit files) is rendered at the
+  finest factor it supports, the clamp the reference applies. The gain is
+  repeated, not interpolated, and the dose weighting works on the FRACTION's
+  dose, the sum of the detector frames it gathers - the fraction is what ages.
 * The output micrograph is half precision by default (an advanced choice,
   float16/float32): a micrograph summed from tens of frames does not want the
   three extra digits of a float32, and half the output is half the directory.

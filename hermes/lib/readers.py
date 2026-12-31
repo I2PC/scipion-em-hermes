@@ -92,7 +92,8 @@ class VitrioFrameReader:
                  workers=DEFAULT_WORKERS,
                  cache=None,
                  memoryBudgetMb=DEFAULT_MEMORY_BUDGET_MB,
-                 maxInFlight=2):
+                 maxInFlight=2,
+                 eerUpsampling=1):
         # Imported here and not at module level: the plugin must stay
         # importable (and usable through ImageHandlerFrameReader) on machines
         # where the vitrio wheels are not available.
@@ -100,6 +101,18 @@ class VitrioFrameReader:
 
         self._vio = vio
         self.eerFrames = int(eerFrames)
+        # EER upsampling (MotionCor3's -EerSampling): render the events onto a
+        # grid 1x, 2x or 4x finer than the detector. The events carry their
+        # position to a sub-pixel quantum finer than a detector pixel, so the
+        # information for the finer grid is in the file - but vitrio's image
+        # path only counts events AT the detector resolution (its binning is
+        # an integer >= 1, coarser is fine, finer is not), so an upsampled
+        # movie is rendered here from the event timeline instead.
+        if int(eerUpsampling) not in (1, 2, 4):
+            raise ValueError('the EER upsampling factor is 1, 2 or 4, not %s'
+                             % eerUpsampling)
+        self.eerUpsampling = int(eerUpsampling)
+        self._eerInfos = {}
         self.workers = max(1, int(workers))
         # How many open readers to keep between movies. This is deliberately
         # tiny: a TIFF reader keeps its whole file mapped, so a cached reader
@@ -134,11 +147,14 @@ class VitrioFrameReader:
         """
         return VitrioFrameReader(eerFrames=self.eerFrames, workers=1, cache=1,
                                  memoryBudgetMb=max(64, self.budgetMb //
-                                                    max(1, int(shards))))
+                                                    max(1, int(shards))),
+                                 eerUpsampling=self.eerUpsampling)
 
     # ------------------------------------------------------------------ API
     def numberOfFrames(self, path):
         """ Frames available in `path`, read from the header only. """
+        if isEer(path) and self.eerUpsampling > 1:
+            return self._eerInfo(path)['frames']
         loader, readers = self._getLoader(isEer(path))
         descriptor = self._query(path, readers)
 
@@ -149,11 +165,41 @@ class VitrioFrameReader:
 
         The gain program asks for it before reading anything: whether the frames
         it is about to sample fit in memory is a question of bytes, and the
-        answer decides if the movie is read once or once per iteration.
+        answer decides if the movie is read once or once per iteration. An
+        upsampled EER answers on the grid it will be rendered onto, so that
+        everything sized from the shape - planes, budgets, the gain - sees the
+        frames that are actually coming.
         """
+        if isEer(path) and self.eerUpsampling > 1:
+            return self._eerInfo(path)['shape']
         _, readers = self._getLoader(isEer(path))
 
         return tuple(self._query(path, readers).extents[-2:])
+
+    def eerFactorOf(self, path):
+        """ The upsampling factor `path` will really be rendered at.
+
+        It is the asked one unless the file places its events too coarsely for
+        it: an event grid of q quanta per detector pixel cannot be cut into
+        more than q finer pixels, so the factor is clamped to what the file
+        supports (MotionCor3 does the same with its 2-bit files). 1 for
+        anything that is not an upsampled EER.
+        """
+        if isEer(path) and self.eerUpsampling > 1:
+            return self._eerInfo(path)['factor']
+
+        return 1
+
+    def hwFramesOf(self, path):
+        """ Detector frames behind an EER (None for the other formats).
+
+        The dose of a fraction is the dose of the detector frames it gathers,
+        and only the event header knows how many there are.
+        """
+        if isEer(path):
+            return self._eerInfo(path)['hwFrames']
+
+        return None
 
     def readMeans(self, requests):
         """ {request.key: FrameMeans} for every request. """
@@ -186,6 +232,12 @@ class VitrioFrameReader:
         if not wanted:
             raise ValueError('None of the requested frames exists, the movie '
                              'has %d frame(s).' % available)
+
+        if isEer(path) and self.eerUpsampling > 1:
+            for chunk in self._iterEerUpsampled(path, wanted):
+                yield chunk
+
+            return
 
         framesPerChunk = max(1, self.memoryBudget //
                              (core[0] * core[1] * self.BYTES_PER_PIXEL))
@@ -244,6 +296,92 @@ class VitrioFrameReader:
 
     def _query(self, path, readers):
         return self._vio.query_descriptor(path, readers)
+
+    # ------------------------------------------------- EER event rendering
+    def _eventsProvider(self):
+        if not hasattr(self, '_events'):
+            self._events = self._vio.detector_event_timeline_reader_provider()
+
+        return self._events
+
+    def _eerInfo(self, path):
+        """ Everything the upsampled EER path needs from the event header.
+
+        The descriptor speaks in position quanta: `extents` is the event grid
+        and `subdivisions` how many quanta a detector pixel spans. The
+        rendered grid is the detector grid times the upsampling factor, and a
+        rendered pixel is `subdivisions / factor` quanta wide - which is why
+        the factor cannot exceed the subdivisions: a pixel of one quantum is
+        as fine as the file goes, and asking for more is answered with less
+        (the clamp MotionCor3 applies to its 2-bit files, generalised).
+
+        Cached per path per reader: the header does not change under us and
+        the shards ask for the same movie.
+        """
+        info = self._eerInfos.get(path)
+
+        if info is None:
+            d = self._eventsProvider().acquire(path).descriptor
+            subNy, subNx = int(d.subdivisions[0]), int(d.subdivisions[1])
+            detNy, detNx = (int(d.extents[0]) // subNy,
+                            int(d.extents[1]) // subNx)
+            factor = self.eerUpsampling
+
+            while factor > 1 and min(subNy, subNx) < factor:
+                factor //= 2
+
+            hwFrames = int(d.time_extent)
+            info = {'shape': (detNy * factor, detNx * factor),
+                    'factor': factor,
+                    'quanta': (subNy // factor, subNx // factor),
+                    'hwFrames': hwFrames,
+                    # the fractions cut the detector frames as evenly as they
+                    # can - the same floor(i*T/N) vitrio's fractionation uses,
+                    # so the 1x and the upsampled path split the time alike.
+                    'frames': min(hwFrames, self.eerFrames),
+                    'rank': int(d.rank)}
+            self._eerInfos[path] = info
+
+        return info
+
+    def _iterEerUpsampled(self, path, wanted):
+        """ The movie, rendered from its events onto the finer grid.
+
+        Each fraction is the events of its slice of detector time, counted
+        per rendered pixel: a histogram of `position / quanta-per-pixel`,
+        which is exactly what the reference's EER renderer does. The read
+        releases the GIL, so the shards decode for real.
+        """
+        vio = self._vio
+        info = self._eerInfo(path)
+        ny, nx = info['shape']
+        qy, qx = info['quanta']
+        n = info['frames']
+        reader = self._eventsProvider().acquire(path)
+        framesPerChunk = max(1, self.memoryBudget // (ny * nx
+                                                      * self.BYTES_PER_PIXEL))
+
+        for start in range(0, len(wanted), framesPerChunk):
+            chunk = wanted[start:start + framesPerChunk]
+            buffer = np.zeros((len(chunk), ny, nx), dtype=self.DEST_DTYPE)
+            timeline = vio.DetectorEventTimeline(info['rank'])
+
+            for k, frame in enumerate(chunk):
+                # 1-based fraction -> its half-open slice of detector frames
+                reader.read((frame - 1) * info['hwFrames'] // n,
+                            frame * info['hwFrames'] // n, timeline)
+                # a copy, not asarray: the view keeps the timeline guarded,
+                # and the next read into it would raise BufferError
+                pos = np.array(timeline.get_positions(), copy=True)
+
+                if pos.size:
+                    flat = ((pos[:, 0] // qy) * nx
+                            + (pos[:, 1] // qx)).astype(np.int64)
+                    buffer[k] = np.bincount(
+                        flat, minlength=ny * nx
+                    ).reshape(ny, nx).astype(self.DEST_DTYPE)
+
+            yield chunk, buffer
 
     @staticmethod
     def _frameCount(descriptor):
@@ -413,6 +551,10 @@ class ImageHandlerFrameReader:
                 % (READER_IMAGE_HANDLER, sys.executable, ex, HERMES_PYTHON)) from ex
 
         self.eerFrames = int(eerFrames)
+        # The ImageHandler counts EER events at the detector resolution and
+        # has no notion of the event grid below it, so it cannot render an
+        # upsampled movie - say so instead of quietly delivering 1x frames.
+        self.eerUpsampling = int(kwargs.get('eerUpsampling', 1))
         self._ih = ImageHandler()
 
     def newShardWorker(self, shards=1):
@@ -422,7 +564,8 @@ class ImageHandlerFrameReader:
         thread is exactly the shape that a thread per range helps with, and
         the caller should not have to care which back-end it is sharding.
         """
-        return ImageHandlerFrameReader(eerFrames=self.eerFrames)
+        return ImageHandlerFrameReader(eerFrames=self.eerFrames,
+                                       eerUpsampling=self.eerUpsampling)
 
     def _location(self, path, frame):
         # Xmipp syntax: the subframes of an EER are grouped into eerFrames
@@ -460,6 +603,11 @@ class ImageHandlerFrameReader:
 
     def iterFrames(self, path, frames):
         """ One frame per read, which is all this back-end knows how to do. """
+        if isEer(path) and self.eerUpsampling > 1:
+            raise ValueError(
+                'EER upsampling needs the %s reader: the ImageHandler counts '
+                'the events at the detector resolution and cannot render them '
+                'finer.' % READER_VITRIO)
         available = self.numberOfFrames(path)
         wanted = [f for f in frames if 1 <= f <= available]
 
