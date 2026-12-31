@@ -45,7 +45,7 @@ from os.path import exists, getsize
 import numpy as np
 
 from pyworkflow import BETA
-from pyworkflow.object import Set
+from pyworkflow.object import CsvList, Set
 import pyworkflow.protocol.constants as cons
 import pyworkflow.protocol.params as params
 from pyworkflow.protocol import ProtStreamingBase
@@ -165,25 +165,9 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                            'growing: movies are aligned as they arrive.')
         # The gain reference is the one the set carries (as the motioncorr
         # protocol uses it), not a free pointer: a set of movies comes with
-        # its gain, and picking a different one here would be a way to
-        # divide by something the movies were not shot with.
-        form.addParam('gainRot', params.IntParam, default=0,
-                      validators=[params.Range(0, 3, 'Rotations go from '
-                                                     '0 to 3.')],
-                      expertLevel=cons.LEVEL_ADVANCED,
-                      label='Gain rotations (90 degrees, counterclockwise)',
-                      help='How many counterclockwise rotations of 90 degrees '
-                           'the gain the input set carries needs to match '
-                           'the movies.')
-        form.addParam('gainFlip', params.IntParam, default=0,
-                      validators=[params.Range(0, 2, 'The flip is 0 (none), '
-                                                     '1 (left-right) or '
-                                                     '2 (up-down).')],
-                      expertLevel=cons.LEVEL_ADVANCED,
-                      label='Gain flip',
-                      help='Flip applied to the gain the input set carries, '
-                           'after the rotations: 0 none, 1 left-right, '
-                           '2 up-down.')
+        # its gain, and picking a different one here would be a way to divide
+        # by something the movies were not shot with. Its orientation is set in
+        # the "Gain and defects" section.
 
         group = form.addGroup('Alignment')
         group.addParam('binFactor', params.FloatParam, default=2.0,
@@ -196,6 +180,7 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         group.addParam('tolerance', params.FloatParam,
                        default=DEFAULT_MC_TOLERANCE,
                        validators=[params.Positive],
+                       expertLevel=cons.LEVEL_ADVANCED,
                        label='Tolerance (px)',
                        help='The alignment stops when no shift moves more '
                             'than this many unbinned pixels in an iteration. '
@@ -203,6 +188,7 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         group.addParam('iterations', params.IntParam,
                        default=DEFAULT_MC_ITERATIONS,
                        validators=[params.Positive],
+                       expertLevel=cons.LEVEL_ADVANCED,
                        label='Maximum iterations',
                        help='Cap on the iterations of the global stage.')
         group.addParam('group', params.IntParam, default=DEFAULT_MC_GROUP,
@@ -231,15 +217,23 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                        validators=[params.Positive],
                        expertLevel=cons.LEVEL_ADVANCED,
                        label='B factor',
-                       help='The Gaussian filter the correlations start with, '
-                            'halved every iteration down to a floor. The '
-                            'local stage starts at a fifth of it. MotionCor3 '
-                            '-Bft.')
+                       help='A Gaussian low-pass, in A^2, applied to the '
+                            'cross-correlations that are searched for the shift '
+                            'peak. A larger B keeps only the low frequencies at '
+                            'the first iteration - a coarse, robust peak that '
+                            'cannot lock onto noise - and the filter is relaxed '
+                            'each iteration until it barely bites. MotionCor3 '
+                            '-Bft (default 500). Leave it unless a very noisy '
+                            'movie aligns to a spurious peak.')
         group.addParam('phaseOnly', params.BooleanParam, default=False,
                        expertLevel=cons.LEVEL_ADVANCED,
                        label='Phase only',
-                       help='Correlate the phases of the sums instead of '
-                            'their amplitudes. MotionCor3 -PrtBd 2.')
+                       help='Divide the cross-correlation by the amplitude of '
+                            'the spectrum, so every frequency votes equally '
+                            'instead of the strong ones dominating. It sharpens '
+                            'the peak when the frames differ a lot in contrast, '
+                            'at the cost of trusting high-frequency noise. '
+                            'MotionCor3 -PhaseOnly; off is the reference.')
 
         form.addParam('batchSize', params.IntParam,
                       default=DEFAULT_MC_BATCH_SIZE,
@@ -252,13 +246,6 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                            'parallelism comes from running batches at the '
                            'same time. Small batches answer sooner in '
                            'streaming.')
-        form.addParam('nFrames', params.IntParam, default=DEFAULT_EER_FRAMES,
-                      label='Number of EER frames',
-                      condition=eerCondition,
-                      validators=[params.GT(0, 'Must be greater than zero.')],
-                      help='EER movies store subframes, which are grouped '
-                           'into this number of frames before being read. '
-                           'Ignored for other formats.')
         # There is no separate "IO threads" parameter: the general thread
         # count (the parallel section below) is the one the user sets, and the
         # reader is handed a share of it (see _ioThreads). Asking twice for
@@ -311,6 +298,31 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                            'the batches of a run one after another; more '
                            'cards let more of them run at the same time.',
                       condition='useGpu')
+
+        form.addSection(label='Gain and defects')
+        form.addParam('gainRot', params.EnumParam,
+                      choices=['no rotation', '90 degrees', '180 degrees',
+                               '270 degrees'],
+                      default=0, display=params.EnumParam.DISPLAY_COMBO,
+                      label='Rotate gain reference',
+                      help='Counterclockwise rotation of the gain the input set '
+                           'carries, to line it up with the movies. The gain '
+                           'itself is taken from the set, not chosen here.')
+        form.addParam('gainFlip', params.EnumParam,
+                      choices=['no flip', 'left-right', 'up-down'],
+                      default=0, display=params.EnumParam.DISPLAY_COMBO,
+                      label='Flip gain reference',
+                      help='Mirror applied to the gain after the rotation.')
+
+        form.addSection(label='EER')
+        form.addParam('eerText', params.LabelParam,
+                      label='These options are ignored for non-EER movies.')
+        form.addParam('nFrames', params.IntParam, default=DEFAULT_EER_FRAMES,
+                      label='Number of EER frames',
+                      condition=eerCondition,
+                      validators=[params.GT(0, 'Must be greater than zero.')],
+                      help='EER movies store subframes, which are grouped into '
+                           'this number of frames before being read.')
 
         # The thread count is what the binary decodes a movie on (see
         # _ioThreads): one reader decodes at the speed of one core whatever
@@ -694,10 +706,28 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         shifts = np.asarray(result['shifts'], dtype=float)
         first = shifts[0]
         movie.setFramesRange(self.framesRange)
-        movie.setAlignment(MovieAlignment(
+        alignment = MovieAlignment(
             first=1, last=len(shifts),
             xshifts=(shifts[:, 0] - first[0]).tolist(),
-            yshifts=(shifts[:, 1] - first[1]).tolist()))
+            yshifts=(shifts[:, 1] - first[1]).tolist())
+
+        # The local (patch) correction, kept so the exact same warp can be
+        # reproduced downstream. It travels as two columns of the alignment,
+        # beside _xshifts: _patchShifts is the residual shift of every patch of
+        # every frame (xcf px, flattened frame-major as nFrames*nPatches*2) and
+        # _patchGrid is [patchX, patchY, patX, patY, planeNx, planeNy, nFrames,
+        # nPatches], enough to reshape and interpret it. A new CsvList reads
+        # back as strings (the flat hydrator has no pType for it), so a consumer
+        # casts to float; the write side is exact.
+        patchShifts = result.get('patchShifts')
+
+        if patchShifts:
+            alignment._patchShifts = CsvList(pType=float)
+            alignment._patchShifts.set(patchShifts)
+            alignment._patchGrid = CsvList(pType=int)
+            alignment._patchGrid.set(result['patchGrid'])
+
+        movie.setAlignment(alignment)
 
         return movie
 

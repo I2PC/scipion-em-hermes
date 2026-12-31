@@ -588,7 +588,7 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
               np.asarray(result['shifts']), params.pixelSize * params.binFactor)
     mark('write', t0)
 
-    return os.path.basename(root + MC_MIC_SUFFIX), {
+    result = {
         'nFrames': nFrames,
         'shifts': np.asarray(result['shifts']).tolist(),
         'driftRms': float(result['driftRms']),
@@ -598,6 +598,22 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
         'iterations': int(result['iterations']),
         'outShape': [int(out.ny), int(out.nx)],
         'error': None}
+
+    # The local correction, kept so it can be reproduced downstream (the same
+    # warp applied to extracted particles). It is the residual shift of every
+    # patch of every frame, in px of the xcf grid, flattened frame-major as
+    # (nFrames, nPatches, 2); `patchGrid` says how to read it back:
+    # [patchX, patchY, patX, patY, planeNx, planeNy, nFrames, nPatches]. The
+    # bad-patch flags and the blend are not stored - both are a deterministic
+    # function of these shifts and this grid, so badPatches() rebuilds them.
+    if params.hasPatches:
+        result['patchShifts'] = np.asarray(patch, dtype=np.float64).ravel().tolist()
+        result['patchGrid'] = [int(grid.patches[0]), int(grid.patches[1]),
+                               int(grid.size[1]), int(grid.size[0]),
+                               int(grid.plane.nx), int(grid.plane.ny),
+                               int(nFrames), int(len(grid.starts))]
+
+    return os.path.basename(root + MC_MIC_SUFFIX), result
 
 
 def buildReader(args, cache=None):

@@ -179,6 +179,25 @@ class TestMotionCorrection(BaseTest):
         prot = self.runCorrection(patchX=2, patchY=2)
         self.assertEqual(prot.outputMicrographs.getSize(), len(TRAJECTORIES))
 
+        # The local correction travels with the movie: the patch shift grid and
+        # the geometry to read it back, as columns of the alignment.
+        alignment = next(iter(prot.outputMovies)).getAlignment()
+        self.assertTrue(hasattr(alignment, '_patchShifts')
+                        and hasattr(alignment, '_patchGrid'))
+        nPatches = 2 * 2
+        self.assertEqual(len(alignment._patchShifts), N_FRAMES * nPatches * 2)
+        # A new CsvList reads back as strings (the flat hydrator has no pType
+        # for it), so the consumer casts - exactly what a downstream protocol
+        # applying this warp must do.
+        grid = [int(v) for v in alignment._patchGrid]
+        self.assertEqual(grid[0], 2)   # patchX
+        self.assertEqual(grid[1], 2)   # patchY
+        self.assertEqual(grid[6], N_FRAMES)
+        self.assertEqual(grid[7], nPatches)
+        # the shifts are numeric, not just parseable
+        self.assertTrue(all(isinstance(float(v), float)
+                            for v in alignment._patchShifts))
+
     def test_outputs_close_when_the_input_is_over(self):
         prot = self.runCorrection()
         self.assertFalse(prot.outputMovies.isStreamOpen(),

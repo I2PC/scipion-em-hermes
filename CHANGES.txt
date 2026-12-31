@@ -238,6 +238,15 @@
   be able to correct it. The separate "IO threads" parameter is gone: the one
   general thread count of the parallel section is what the user sets, and the
   reader is handed a share of it.
+* The form is organised into the sections the motioncorr protocol uses: Gain and
+  defects (the gain rotation and mirror, now dropdowns), EER (the frame
+  count), and the alignment group. Tolerance and the iteration cap are advanced;
+  the B factor and phase-only stay advanced but now say plainly what they do.
+* The local (patch) correction is kept on the output movie, so the exact warp
+  can be reproduced downstream: the residual shift of every patch of every frame
+  (xcf px) and the grid to read it, as two columns of the alignment beside
+  _xshifts (_patchShifts, _patchGrid). The bad-patch flags and the blend are not
+  stored - both are a deterministic function of those shifts and that grid.
 * The output micrograph is half precision by default (an advanced choice,
   float16/float32): a micrograph summed from tens of frames does not want the
   three extra digits of a float32, and half the output is half the directory.
