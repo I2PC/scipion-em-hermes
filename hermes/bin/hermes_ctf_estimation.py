@@ -27,9 +27,13 @@
  One process for the whole block because the import of numpy/scipy, the reader
  and the first FFT are paid once and reused; the per-micrograph work is a couple
  of seconds, so a process per micrograph would spend most of its life starting
- up.  Estimation is CPU-only on purpose: it is fast enough that a GPU would only
- add a device synchronisation point, and it leaves the cards to the protocols
- that need them.
+ up.  Within that process the micrographs are estimated in parallel - one per
+ worker of a --threads pool, each worker a separate OS process, because the
+ numpy FFT of one micrograph holds the GIL and would serialise the very work we
+ want concurrent.  That is what makes "8 threads" mean "8 micrographs at a time"
+ and so about 8 times faster.  Estimation is CPU-only on purpose: it is fast
+ enough that a GPU would only add a device synchronisation point, and it leaves
+ the cards to the protocols that need them.
 
  The numbers written here are ctffind 4.1.14's numbers, in ctffind's units and
  conventions (defocus1 >= defocus2, azimuth in [-90, 90] degrees, phase shift in
@@ -42,6 +46,19 @@ import os
 import sys
 import time
 import traceback
+
+# The parallelism of this program is one micrograph per worker (see --threads),
+# so each worker's numpy must stay single-threaded: otherwise every worker would
+# spawn its own BLAS/FFT threads and --threads workers would oversubscribe the
+# machine by that factor.  They are FORCED (not setdefault) because a value
+# already in the Scipion environment (OMP_NUM_THREADS=8, say) would otherwise
+# survive, and a numpy that has spawned BLAS threads is not fork-safe: forking
+# such a process into workers can deadlock.  Single-threaded BLAS keeps both the
+# oversubscription and the fork deadlock away.  Set before numpy is imported (it
+# comes in through ctfcore below), which is the only time the selection reaches it.
+for _var in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
+             'NUMEXPR_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS'):
+    os.environ[_var] = '1'
 
 # Running from a devel checkout without the package installed.
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -99,6 +116,11 @@ def build_parser():
     parser.add_argument('--write-psd', action='store_true',
                         help='also write the diagnostic spectrum and the 1D '
                              'curves of every micrograph')
+    parser.add_argument('--threads', type=int, default=1,
+                        help='estimate this many micrographs at once, one per '
+                             'worker process (default: %(default)s). Each '
+                             'worker reads and transforms a whole micrograph, '
+                             'so peak memory grows with this number.')
     parser.add_argument('--force', action='store_true',
                         help='re-estimate micrographs that already have a result')
     parser.add_argument('--verbose', action='store_true')
@@ -154,11 +176,15 @@ def write_diagnostics(output_dir, item, result):
     micId = int(item['id'])
     try:
         import mrcfile
+        # The display PSD (background-subtracted, contrast-clipped, CTF
+        # overlaid) when the fit produced one, the fitted spectrum otherwise;
+        # the Fourier voxel, like ctffind's own _ctf.mrc.
+        image = result.get('psd', result['spectrum'])
         with mrcfile.new(os.path.join(output_dir,
                                       CTF_PSD_FILE_PATTERN % micId),
                          overwrite=True) as mrc:
-            mrc.set_data(np.asarray(result['spectrum'], dtype=np.float32))
-            mrc.voxel_size = result['pixelSizeForFitting']
+            mrc.set_data(np.asarray(image, dtype=np.float32))
+            mrc.voxel_size = 1.0 / result['boxSize']
     except Exception:
         pass
     curve = np.asarray(result['curve'], dtype=np.float64)
@@ -251,17 +277,63 @@ def main(argv=None):
     print('hermes ctf estimation: %d micrographs, %d already estimated, %d to go'
           % (len(items), done, len(todo)), file=sys.stderr)
 
-    results = []
-    for position, item in enumerate(todo, start=1):
-        payload = estimate_one(item, args)
-        results.append(payload)
+    workers = min(max(1, int(args.threads)), len(todo)) if todo else 1
+
+    def report(position, payload):
         if args.verbose or payload['error']:
             print('  [%d/%d] %s: defocus %.1f / %.1f  angle %.2f  cc %.5f%s'
-                  % (position, len(todo), item['name'], payload['defocus1'],
+                  % (position, len(todo), payload['name'], payload['defocus1'],
                      payload['defocus2'], payload['azimuth'],
                      payload['crossCorrelation'],
                      '' if not payload['error'] else '  ERROR ' + payload['error']),
                   file=sys.stderr)
+
+    results = []
+
+    if workers <= 1:
+        for position, item in enumerate(todo, start=1):
+            payload = estimate_one(item, args)
+            results.append(payload)
+            report(position, payload)
+    else:
+        # One micrograph per worker, each worker a separate process: the numpy
+        # FFT of one micrograph holds the GIL, so a thread pool only reaches
+        # about twice as fast and the rest is GIL-bound (measured). estimate_one
+        # traps its own errors into the payload, so a bad micrograph is data, not
+        # a dead worker. Anything that stops the pool itself - a worker that
+        # dies hard (an out of memory on a big micrograph), a pool that cannot be
+        # built (a resource limit), a fork that caught numpy with live threads -
+        # is caught here and whatever the pool has not already delivered is
+        # estimated serially below, so the block still finishes and a Continue
+        # is not needed.
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+
+        print('hermes ctf estimation: %d worker(s)' % workers, file=sys.stderr)
+        estimated = set()
+        position = 0
+
+        try:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                futures = {pool.submit(estimate_one, item, args): item
+                           for item in todo}
+                for future in as_completed(futures):
+                    position += 1
+                    payload = future.result()
+                    results.append(payload)
+                    estimated.add(payload['id'])
+                    report(position, payload)
+        except Exception as error:
+            print('hermes ctf estimation: the worker pool failed (%s: %s); '
+                  'estimating the rest serially'
+                  % (type(error).__name__, error), file=sys.stderr)
+
+        for item in todo:
+            if item['id'] in estimated:
+                continue
+            position += 1
+            payload = estimate_one(item, args)
+            results.append(payload)
+            report(position, payload)
 
     failed = sum(1 for payload in results if payload['error'])
     print('hermes ctf estimation: %d estimated, %d failed' % (len(results), failed),

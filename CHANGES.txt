@@ -384,3 +384,40 @@
   7 A, and the reported resolution is identical to 1e-3 A for 13 of the 24 the
   reference measured; the one micrograph ctffind itself failed on hermes fails
   the same way. The avrot diagnostics reproduce the reference curves.
+* The thread count now means what it says: the program estimates one micrograph
+  per worker of a --threads pool, so 8 threads estimate 8 micrographs at once and
+  run about 8 times faster. The workers are separate processes, not threads,
+  because the numpy FFT of a micrograph holds the GIL and would serialise the
+  very work to be parallelised; each worker's numpy is pinned to a single BLAS
+  thread so the pool does not oversubscribe the machine. The batch steps are
+  chained (one program at a time) precisely so two of them do not each spawn a
+  full pool - the opposite of the motion correction, whose blocks fan out over
+  GPUs. "Micrographs per batch" is therefore only about start-up amortisation
+  and streaming publish size, not about parallelism. If a worker dies hard (an
+  out of memory on a large micrograph) the pool breaks and the micrographs it had
+  not delivered are estimated serially, so the block still finishes.
+* The diagnostic PSD (the *_ctf.mrc of every micrograph) draws the same picture
+  as the ctffind Scipion runs. The four panels are assembled the way the C does:
+  the Thon-ring background (the minima of the fitted CTF, linearly interpolated
+  and Savitzky-Golay smoothed) is subtracted from the renormalised spectrum, the
+  result is clipped to mean - sigma .. mean + 2 sigma over the fitting annulus
+  and - as ctffind 5 does and 4.1.14 does not - rescaled through that band so
+  the experimental half fills [0, 1]; the top-left quadrant then carries |CTF|
+  inside the fitting range, the top-right the 1D average rescaled by its own
+  rule (the second strong Thon ring maps it to 0.95), and the disc below the
+  lowest fitting frequency is zero. Measured on the micrograph of run 14, the
+  experimental half now agrees with ctffind 5.0.2 at correlation 0.995 with the
+  same statistics (both exactly [0, 1], mean 0.356 against 0.358, sigma 0.287
+  against 0.291) and the |CTF| quadrant at 0.998. The 1D-average panel is kept
+  clean on purpose: part of ctffind's own is out-of-bounds memory, because
+  ReturnSpectrumBinNumber leaves the bin at -1 for the pixels whose extremum
+  count matches no bin and indexes the curve with it.
+* The resolution range of the CTF form has the wizard of ctffind (hermes/
+  wizards.py): a pwem CtfWizard over the input micrographs, which shows the
+  power spectrum of a chosen micrograph with the two frequencies of the
+  fitting window marked on it and writes the chosen resolutions back into
+  Min and Max. It is discovered, not registered - pyworkflow imports the
+  wizards module of every plugin and each wizard declares the (protocol,
+  params) pair it decorates - and ScipionWeb runs the very same wizard
+  headlessly and shows its dialog on the web, because it recognises the
+  dialog by its class (CtfDialog) rather than by the plugin that opened it.

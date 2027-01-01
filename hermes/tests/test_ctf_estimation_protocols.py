@@ -455,5 +455,31 @@ class TestResultPaths(unittest.TestCase):
         self.assertEqual(CTF_PSD_FILE_PATTERN % 3, 'micrograph_000003_ctf.mrc')
 
 
+class TestCtfRangeWizard(unittest.TestCase):
+    """ The resolution-range wizard of the form (hermes.wizards). No Scipion
+    and no display: what is checkable here is that the wizard declares itself
+    for the two resolution params of this protocol, and that a protocol
+    without input yet answers the questions the wizard asks of it instead of
+    raising - on an empty input the wizard must show its warning, not a
+    traceback. """
+
+    def test_the_wizard_targets_the_resolution_params(self):
+        from ..wizards import HermesCtfRangeWizard
+        self.assertEqual(HermesCtfRangeWizard._targets,
+                         [(HermesProtCtfEstimation, ['lowRes', 'highRes'])])
+
+    def test_an_empty_form_answers_without_raising(self):
+        from ..wizards import HermesCtfRangeWizard
+        params = HermesCtfRangeWizard()._getParameters(HermesProtCtfEstimation())
+        self.assertEqual(params['label'], ['lowRes', 'highRes'])
+        self.assertEqual(params['value'], [30.0, 5.0],
+                         'the wizard should start from the resolutions the '
+                         'form itself would have shown')
+        self.assertIsNone(params['sampling'],
+                          'with no micrographs there is no sampling rate to '
+                          'quote, and the wizard reads this None as the order '
+                          'to warn instead of opening the dialog')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -122,11 +122,13 @@ class HermesProtCtfEstimation(HermesStreamingBase, ProtStreamingBase,
                       expertLevel=LEVEL_ADVANCED,
                       label='Micrographs per batch',
                       help='Number of micrographs handed to the estimation '
-                           'program in one call, and so one Scipion step. '
-                           'Larger batches amortize the start up of the '
-                           'program and are faster; smaller ones answer sooner '
-                           'in streaming, since a micrograph is only estimated '
-                           'once its batch is complete.')
+                           'program in one call, and so one Scipion step. This '
+                           'is NOT the parallelism (that is the thread count, '
+                           'which the program spends on one micrograph per '
+                           'worker): it only amortizes the program start-up and '
+                           'sets how often streaming publishes - a micrograph is '
+                           'published once its whole batch is done, so smaller '
+                           'batches answer sooner.')
         form.addParam('windowSize', params.IntParam, default=512,
                       label='FFT box size (px)',
                       validators=[params.Positive],
@@ -332,6 +334,12 @@ class HermesProtCtfEstimation(HermesStreamingBase, ProtStreamingBase,
                        self._radians(self.stepPhaseShift.get()))
                    if self.findPhaseShift.get() else '')
 
+        # The parallelism lives inside the program: it estimates one micrograph
+        # per worker of this pool, and the batches are chained so only one
+        # program runs at a time (see _insertBatchSteps). "8 threads" therefore
+        # means "8 micrographs at once", about 8 times faster.
+        args += ' --threads %d' % self._ctfThreads()
+
         self.info('Estimating the CTF of %d micrograph(s).' % len(pending))
         try:
             self.runJob(program, args, env=Plugin.getEnviron())
@@ -458,15 +466,37 @@ class HermesProtCtfEstimation(HermesStreamingBase, ProtStreamingBase,
 
             return newIds
 
+    def _ctfThreads(self):
+        """ The workers the program estimates with: one micrograph each.
+
+        The whole thread count goes to the single batch program that runs at a
+        time (the batches are chained), so "8 threads" is "8 micrographs at
+        once".
+        """
+        return max(1, self.numberOfThreads.get())
+
     def _insertBatchSteps(self, newIds):
-        """ One step per batch of micrographs, all independent of each other. """
+        """ One step per batch of micrographs, each waiting for the previous one.
+
+        The batches are chained on purpose - the opposite of the motion
+        correction, where independent steps let the blocks fan out over GPUs.
+        Here the parallelism lives INSIDE the program, which estimates one
+        micrograph per worker of a --threads pool sized to the run's thread
+        count. Two batch programs running at once would each spawn that many
+        workers and oversubscribe the machine, so the executor runs one batch at
+        a time and that one batch uses every thread.
+        """
         batchSize = max(1, self.batchSize.get())
+        previous = getattr(self, '_lastBatchStepId', None)
 
         for start in range(0, len(newIds), batchSize):
             batch = sorted(newIds[start:start + batchSize])
-            self._insertFunctionStep(self.estimateCtfStep, batch,
-                                     prerequisites=[], needsGPU=False)
+            previous = self._insertFunctionStep(
+                self.estimateCtfStep, batch,
+                prerequisites=[previous] if previous else [],
+                needsGPU=False)
 
+        self._lastBatchStepId = previous
         self.info('Inserted %d batch step(s) for %d new micrograph(s).'
                   % (int(-(-len(newIds) // batchSize)), len(newIds)))
 

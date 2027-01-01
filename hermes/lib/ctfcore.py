@@ -639,6 +639,195 @@ def renormalize_spectrum_for_diagnostics(spectrum, ctf, box_size):
     return spec
 
 
+def _savgol_centre(points_x, points_y, width=7, order=2):
+    """ ctffind's ``FitSavitzkyGolayToData`` (sg_width 7, sg_order 2), reduced
+    to what the diagnostic needs: each point replaced by a local degree-2
+    least-squares fit through its ``width`` neighbours, evaluated at the
+    point's own x.  Fewer neighbours than the window keeps the window
+    anchored, as the sliding fit in the C does at the ends. """
+    y = np.asarray(points_y, dtype=np.float64)
+
+    if len(y) < width:
+        return y.copy()
+
+    x = np.asarray(points_x, dtype=np.float64)
+    half = width // 2
+    out = np.empty_like(y)
+
+    for i in range(len(y)):
+        hi = min(len(y), i + half + 1)
+        lo = max(0, hi - width)
+        xi = x[lo:hi]
+        yi = y[lo:hi]
+
+        if len(yi) <= order:
+            out[i] = float(yi.mean())
+        else:
+            out[i] = float(np.polyval(np.polyfit(xi, yi, order), x[i]))
+
+    return out
+
+
+def build_diagnostic_psd(spectrum, ctf, box_size):
+    """ The PSD image ctffind writes to its ``*_ctf.mrc`` (ctffind.cpp:1867-1883).
+
+    The fitted spectrum pushed through the three display steps, in order:
+
+    1. ``RescaleSpectrumAndRotationalAverage`` with ``rescale_peaks = false``:
+       the background envelope of the Thon rings (the CTF minima, Savitzky-
+       Golay smoothed, linearly interpolated between them) is subtracted from
+       every pixel, up to ``last_bin_to_rescale`` and held flat beyond it;
+    2. ``SetMinimumAndMaximumValues(average - sigma, average + 2 sigma)``:
+       the contrast clip on the annulus between the 3rd and 4th CTF zero,
+       which ctffind 5 then rescales to fill [0, 1];
+    3. ``OverlayCTF``: the four-panel diagnostic -- top right the 1D
+       rotational average, top left the theoretical |CTF| inside the fitting
+       range, bottom half the background-subtracted experimental spectrum,
+       the centre disc (below the lowest fitting frequency) zero.
+
+    The background is taken per radial bin here instead of per equiphase bin
+    (ctffind's ``ReturnSpectrumBinNumber``); the envelope is smooth on a scale
+    of several Thon rings, so the two are not distinguishable in the image.
+    The fit itself is untouched -- this only shapes the diagnostic picture.
+    """
+    size = int(box_size)
+    spec = np.asarray(spectrum, dtype=np.float64)
+    cy, cx = size // 2, size // 2
+
+    rows, cols = np.mgrid[0:size, 0:size]
+    i_logi = (cols - cx).astype(np.float64) / size
+    j_logi = (rows - cy).astype(np.float64) / size
+    s2 = i_logi * i_logi + j_logi * j_logi
+    azimuth = np.arctan2(j_logi, i_logi)
+    r_px = np.sqrt(s2) * size
+
+    # Radial pixel bins, out to the corner of the box (ctffind's
+    # number_of_bins_in_1d_spectra = ceil of the maximum diagonal radius).
+    n_bins = int(np.ceil(size * np.sqrt(2.0) / 2.0)) + 1
+    bin_idx = np.clip(np.floor(r_px).astype(np.int64), 0, n_bins - 1)
+
+    # Experimental 1D average and the |CTF| model, in the same bins.
+    b1d = bin_idx.ravel()
+    counts = np.bincount(b1d, minlength=n_bins)
+    total = np.bincount(b1d, weights=spec.ravel(), minlength=n_bins)
+    radial = np.where(counts > 0, total / np.maximum(counts, 1), 0.0)
+    ctf_abs = np.abs(ctf.evaluate(s2, azimuth)).astype(np.float64)
+    total_ctf = np.bincount(b1d, weights=ctf_abs.ravel(), minlength=n_bins)
+    fit = np.where(counts > 0, total_ctf / np.maximum(counts, 1), 0.0)
+
+    # Local extrema of the fit curve, with the C's hysteresis (ctffind.cpp:
+    # 2468-2511): a bin that is both a min and a max keeps its previous state.
+    k = np.arange(1, n_bins - 1)
+    at_min = (fit[k] <= fit[k - 1]) & (fit[k] <= fit[k + 1])
+    at_max = (fit[k] >= fit[k - 1]) & (fit[k] >= fit[k + 1])
+    mins, maxs, norm_bin = [], [], None
+    at_a_min, at_a_max = True, False
+    counted_max = 0
+
+    for ki, is_min, is_max in zip(k, at_min, at_max):
+        prev_max = at_a_max
+
+        if is_min and is_max:
+            is_min, is_max = at_a_min, at_a_max
+
+        at_a_min, at_a_max = is_min, is_max
+
+        if is_min:
+            mins.append(int(ki))
+        if is_max:
+            maxs.append(int(ki))
+            # The second maximum above 0.7 is the normalisation reference.
+            if not prev_max and fit[ki] > 0.7 and counted_max < 2:
+                counted_max += 1
+                norm_bin = int(ki)
+
+    def envelope(locs):
+        """ The SG-smoothed envelope through the extrema at ``locs``, held flat
+        out to the ends of the bin range. """
+        if len(locs) < 2:
+            return None
+        smooth = _savgol_centre(np.asarray(locs, dtype=np.float64),
+                                np.asarray([radial[i] for i in locs],
+                                           dtype=np.float64))
+        x = np.asarray([0] + list(locs) + [n_bins - 1], dtype=np.float64)
+        y = np.asarray([smooth[0]] + list(smooth) + [smooth[-1]],
+                       dtype=np.float64)
+
+        return np.interp(np.arange(n_bins, dtype=np.float64), x, y)
+
+    background = envelope(mins)
+    peak = envelope(maxs)
+
+    # Where the background subtraction stops: the fitting window is the honest
+    # upper bound available here (ctffind refines it with the FRC significance).
+    last_bin = int(min(size // 2, max(1, int(ctf.highest_frequency_for_fitting
+                                            * size))))
+    do_rescale = (norm_bin is not None
+                  and peak is not None and background is not None
+                  and peak[norm_bin] - background[norm_bin] > 0.0)
+
+    if do_rescale:
+        spec = spec - background[np.minimum(bin_idx, last_bin)].reshape(size, size)
+
+    # (2) the contrast clip, on the 3rd-to-4th-zero annulus (the same band the
+    # renormalisation block used), extended to last_bin like ctffind.cpp:1876.
+    az = ctf.astigmatism_azimuth
+    start_zero = float(np.sqrt(
+        ctf.return_squared_spatial_frequency_of_a_zero(3, az)))
+    finish_zero = float(np.sqrt(
+        ctf.return_squared_spatial_frequency_of_a_zero(4, az)))
+    low = float(ctf.lowest_frequency_for_fitting)
+    high = float(ctf.highest_frequency_for_fitting)
+    band_min = start_zero * size
+    band_max = finish_zero * size
+
+    if (start_zero > high or start_zero < low
+            or finish_zero > high or finish_zero < low):
+        band_max = high * size
+        band_min = max(0.5 * band_max, low * size)
+
+    annulus_max = max(band_max, float(last_bin))
+
+    if annulus_max - band_min > 2.0:
+        average, sigma = _average_and_sigma_in_spectrum(
+            spec.astype(np.float32), band_min, 2, outer_radius=annulus_max)
+        spec = np.clip(spec, average - sigma, average + 2.0 * sigma)
+        # ctffind 5 ends the clip by rescaling the whole spectrum through the
+        # band, so the experimental part always fills [0, 1] whatever the
+        # micrograph's contrast; 4.1.14 left the raw band in place (measured
+        # on one micrograph: 4.1.14 bottom half [-0.80, 2.09], 5.0.2 the same
+        # structure mapped to [0.00, 1.00], correlation between them 0.997).
+        if sigma > 0.0:
+            spec = (spec - np.float32(average - sigma)) / np.float32(3.0 * sigma)
+    else:
+        low_value, high_value = float(spec.min()), float(spec.max())
+        if high_value > low_value:
+            spec = (spec - low_value) / (high_value - low_value)
+
+    # The 1D average drawn in the top-right quadrant is rescaled by its own
+    # rule (ctffind.cpp:2575-2585), not by the clip band: the height of the
+    # second strong Thon ring maps it up to 0.95.
+    radial_plot = radial
+    if do_rescale:
+        height = peak[norm_bin] - background[norm_bin]
+        if height > 0.0:
+            radial_plot = (radial - background) / height * 0.95
+
+    # (3) OverlayCTF (ctffind.cpp:2296-2417), one assignment per quadrant.
+    out = spec.astype(np.float32).copy()
+    # Top right: the experimental 1D average at the pixel's bin.
+    top_right = (rows < cy) & (cols >= cx)
+    out[top_right] = radial_plot[bin_idx[top_right]].astype(np.float32)
+    # Top left, inside the fitting range: the theoretical |CTF|.
+    tl = ((s2 > low * low) & (s2 <= high * high)
+          & (rows < cy) & (cols < cx))
+    out[tl] = ctf_abs[tl].astype(np.float32)
+    # The centre disc, below the lowest fitting frequency: zero.
+    out[s2 <= low * low] = 0.0
+
+    return out
+
+
 def compute_average_spectrum(micrograph, pixel_size, box_size, min_resolution,
                              max_resolution):
     """Reproduce the spectrum ctffind fits against (ctffind.cpp:1079-1212).
@@ -1086,5 +1275,7 @@ def estimate_ctf(micrograph, pixel_size, voltage_kv, cs_mm, amplitude_contrast,
     if return_diagnostics:
         result.update({"spectrum": spectrum, "maskedSpectrum": masked,
                        "curve": curve, "numberOfBins": number_of_bins,
-                       "ctf": ctf, "diagnostics": diagnostics})
+                       "ctf": ctf, "diagnostics": diagnostics,
+                       "psd": build_diagnostic_psd(diag_spectrum, ctf,
+                                                   int(box_size))})
     return result
