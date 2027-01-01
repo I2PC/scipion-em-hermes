@@ -39,6 +39,7 @@ if pw.Config.getDomain() is None:
     pw.Config.setDomain('pwem')
 
 from ..protocols import HermesProtMotionCorrection
+from ..protocols.protocol_motion_correction import gainShapeAfter
 from ..lib.constants import ATTR_MC_DRIFT, ATTR_MC_UNMODELLED
 
 N_FRAMES = 10
@@ -253,6 +254,108 @@ class TestMotionCorrection(BaseTest):
         self.assertFalse(prot.outputMovies.isStreamOpen(),
                          'the outputs must close with the input')
         self.assertFalse(prot.outputMicrographs.isStreamOpen())
+
+
+class TestGainShapeAfter(unittest.TestCase):
+    """ The shape a gain takes after the orientation the program gives it:
+    rot90 first (odd rotations swap the sides), then the mirror (which
+    never does). """
+
+    def test_only_odd_rotations_swap_the_sides(self):
+        self.assertEqual(gainShapeAfter((200, 300), 0), (200, 300))
+        self.assertEqual(gainShapeAfter((200, 300), 1), (300, 200))
+        self.assertEqual(gainShapeAfter((200, 300), 2), (200, 300))
+        self.assertEqual(gainShapeAfter((200, 300), 3), (300, 200))
+
+    def test_the_mirror_never_moves_the_shape(self):
+        for rotations in range(4):
+            for flip in (1, 2):
+                self.assertEqual(
+                    gainShapeAfter((200, 300), rotations, flip),
+                    gainShapeAfter((200, 300), rotations))
+
+
+class TestGainShapeValidation(BaseTest):
+    """ The validation catches the gain that cannot be multiplied with the
+    frames before the run starts: Protocol 34 lost every movie of its run
+    to a reference that was the transpose of the frames, and the two file
+    headers know that without reading a pixel. The movies here are
+    deliberately not square - a square frame cannot tell a transposition
+    apart, which is half of why this went unnoticed. """
+
+    #: rows, cols of the movie frames
+    FRAME = (200, 300)
+
+    @classmethod
+    def setUpClass(cls):
+        import mrcfile
+        from pwem.objects import Movie, SetOfMovies
+
+        setupTestProject(cls)
+        cls.movieDir = tempfile.mkdtemp(prefix='hermes_mc_gain_')
+
+        movieSet = SetOfMovies(
+            filename=os.path.join(cls.movieDir, 'movies.sqlite'))
+        movieSet.setSamplingRate(1.0)
+
+        for number in range(1, 3):
+            path = os.path.join(cls.movieDir, 'movie_%03d.mrcs' % number)
+            with mrcfile.new(path, overwrite=True) as mrc:
+                mrc.set_data(np.ones((3,) + cls.FRAME, dtype=np.float32))
+            movie = Movie()
+            movie.setFileName(path)
+            movieSet.append(movie)
+
+        movieSet.write()
+        movieSet.close()
+
+        cls.movieSet = SetOfMovies(
+            filename=os.path.join(cls.movieDir, 'movies.sqlite'))
+        cls.movieSet.loadAllProperties()
+        cls.proj.mapper.store(cls.movieSet)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.movieDir, ignore_errors=True)
+
+    def writeGain(self, shape):
+        import mrcfile
+        path = os.path.join(self.movieDir, 'gain_%d_%d.mrc' % shape)
+        with mrcfile.new(path, overwrite=True) as mrc:
+            mrc.set_data(np.ones(shape, dtype=np.float32))
+        return path
+
+    def gainErrorsOf(self, gainPath, **kwargs):
+        kwargs.setdefault('gainRot', 0)
+        kwargs.setdefault('gainFlip', 0)
+        self.movieSet.setGain(gainPath)
+        self.movieSet.write()
+        prot = self.newProtocol(HermesProtMotionCorrection,
+                                inputMovies=self.movieSet,
+                                numberOfThreads=3, **kwargs)
+        return [error for error in prot._validate()
+                if 'gain' in error.lower()]
+
+    def test_matching_gain_passes(self):
+        self.assertEqual(self.gainErrorsOf(self.writeGain(self.FRAME)), [])
+
+    def test_transposed_gain_is_caught(self):
+        errors = self.gainErrorsOf(self.writeGain(self.FRAME[::-1]))
+        self.assertEqual(len(errors), 1)
+        self.assertIn('do not match', errors[0])
+        # and the message names the remedy: the rotation that swaps sides
+        self.assertIn('90', errors[0])
+
+    def test_transposed_gain_with_the_right_rotation_passes(self):
+        self.assertEqual(
+            self.gainErrorsOf(self.writeGain(self.FRAME[::-1]), gainRot=1),
+            [])
+
+    def test_gain_of_another_detector_is_caught_whatever_the_rotation(self):
+        for gainRot in range(4):
+            errors = self.gainErrorsOf(self.writeGain((100, 100)),
+                                       gainRot=gainRot)
+            self.assertEqual(len(errors), 1, 'rot %d' % gainRot)
 
 
 if __name__ == '__main__':

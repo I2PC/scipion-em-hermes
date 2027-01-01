@@ -573,3 +573,13 @@
   happen. HermesStreamingBase wraps the insert, the update and the two step
   callbacks, so every protocol that streams is covered and not only the one
   that found it.
+* The motion correction refuses a gain reference whose shape cannot match
+  its movies. The gain multiplies the frames of a movie, so a gain of
+  3838 x 3710 over movies of 3710 x 3838 fails on every movie of the run
+  with a broadcast error - after the protocol has been scheduled, and a
+  rotation or a flip of the gain can hide the mismatch, because a 90 degree
+  rotation swaps the sides. The validation compares the shape of the gain,
+  after the rotation and flip asked for, with the shape of a movie frame,
+  and when they do not agree it says so before anything runs - naming the
+  rotation that would fix it, and hermes - movie gain when the orientation
+  itself is unknown.

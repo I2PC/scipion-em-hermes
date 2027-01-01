@@ -76,6 +76,24 @@ MC_SCRIPT = 'hermes_motion_correction.py'
 OUTPUT_MOVIES = 'outputMovies'
 OUTPUT_MICROGRAPHS = 'outputMicrographs'
 
+#: The two gain orientations the form offers, in the order the program
+#: applies them: rot90 first, then the mirror.
+GAIN_ROTATIONS = ['no rotation', '90 degrees', '180 degrees', '270 degrees']
+GAIN_FLIPS = ['no flip', 'left-right', 'up-down']
+
+
+def gainShapeAfter(shape, rotations=0, flip=0):
+    """ The shape (rows, cols) of a gain after the orientation the program
+    gives it. Only the rotation moves the shape, and only when it is odd;
+    the mirror sends the rows and columns through the same order the other
+    way, and changes nothing else. """
+    rows, cols = shape
+
+    if int(rotations) % 2:
+        rows, cols = cols, rows
+
+    return (rows, cols)
+
 
 class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                                  EMProtocol):
@@ -339,15 +357,14 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
 
         form.addSection(label='Gain and defects')
         form.addParam('gainRot', params.EnumParam,
-                      choices=['no rotation', '90 degrees', '180 degrees',
-                               '270 degrees'],
+                      choices=GAIN_ROTATIONS,
                       default=0, display=params.EnumParam.DISPLAY_COMBO,
                       label='Rotate gain reference',
                       help='Counterclockwise rotation of the gain the input set '
                            'carries, to line it up with the movies. The gain '
                            'itself is taken from the set, not chosen here.')
         form.addParam('gainFlip', params.EnumParam,
-                      choices=['no flip', 'left-right', 'up-down'],
+                      choices=GAIN_FLIPS,
                       default=0, display=params.EnumParam.DISPLAY_COMBO,
                       label='Flip gain reference',
                       help='Mirror applied to the gain after the rotation.')
@@ -1004,6 +1021,54 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         """
         return self.inputMovies.get().getGain() or ''
 
+    def _gainShapeComplaint(self, gainFn):
+        """ Why the gain, oriented as the form says, cannot be multiplied
+        with the movie frames - or '' when it can, or when either shape
+        cannot be read to have an opinion.
+
+        The frames are read at their own size (an upsampled EER grows the
+        gain inside the program, never here), so the gain must match the
+        movie file's own frame dimensions after rot90 and the mirror. """
+        try:
+            import mrcfile
+            with mrcfile.open(self._absolute(gainFn), mode='r',
+                              permissive=True) as mrc:
+                gainShape = (int(mrc.header.ny), int(mrc.header.nx))
+        except Exception:
+            # An unreadable header is the run's complaint to make, with
+            # the path and the details; validation stays out of it.
+            return ''
+
+        firstMovie = self.inputMovies.get().getFirstItem()
+
+        if firstMovie is None:
+            return ''
+
+        try:
+            dim = firstMovie.getDim()
+        except Exception:
+            dim = None
+
+        if not dim or not dim[0] or not dim[1]:
+            return ''
+
+        frameShape = (int(dim[1]), int(dim[0]))
+        rotations, flip = self.gainRot.get(), self.gainFlip.get()
+        oriented = gainShapeAfter(gainShape, rotations, flip)
+
+        if oriented == frameShape:
+            return ''
+
+        return ('The gain reference is %d x %d and the movie frames are '
+                '%d x %d: after %s and %s the gain is %d x %d, and the '
+                'alignment would multiply shapes that do not match. A 90 '
+                'or 270 degree rotation swaps the sides of the gain; if '
+                'the orientation itself is unknown, hermes - movie gain '
+                'searches it.'
+                % (gainShape[1], gainShape[0], frameShape[1], frameShape[0],
+                   GAIN_ROTATIONS[rotations], GAIN_FLIPS[flip],
+                   oriented[1], oriented[0]))
+
     def _dosePerFrame(self):
         """ The per-frame beam dose of the input set, in e/A^2; 0 if unknown.
 
@@ -1185,6 +1250,17 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
 
         if gainFn and not exists(gainFn):
             errors.append('The gain image %s does not exist.' % gainFn)
+        elif gainFn:
+            # Protocol 34 lost every movie of its run to a gain reference
+            # that was the transpose of the frames: the alignment divides
+            # the frames by the gain, and shapes that do not agree kill
+            # the whole batch on the first multiplication. The two file
+            # headers know whether they agree before a single frame is
+            # read, so say it here instead.
+            complaint = self._gainShapeComplaint(gainFn)
+
+            if complaint:
+                errors.append(complaint)
 
         return errors
 
