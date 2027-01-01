@@ -29,10 +29,18 @@
  movie at a time because the GPU memory is the per-movie limit, not the batch
  size.
 
- The shifts are reported as the frames were measured: the displacement of every
- frame from the central one, in unbinned px and in the orientation the file was
- read in. How those become the shifts a downstream program applies is the
- protocol's decision, not the measurement's.
+ The shifts are reported as the physical displacement of every frame from the
+ central one, in unbinned px and in the orientation the file was read in, and
+ the x and the y component are the very same kind of quantity: a positive x is
+ a frame content sitting further along the columns, a positive y further along
+ the rows. The alignment measures and corrects with this one sign on both axes
+ (it finds the correlation peak and puts the frame back with a phase ramp of
+ -shift, and the micrograph comes out sharp). MotionCor3's log is the opposite
+ - it reports the correction, and on TIFF it also reads the frames upside down -
+ so its x and y do not carry the same physical meaning as each other; ours
+ deliberately do, which is why the global-shifts plot can look x-mirrored
+ against the motioncorr plugin's. How these become the shifts a downstream
+ program applies is the protocol's decision, not the measurement's.
 """
 import argparse
 import json
@@ -101,6 +109,19 @@ def parseArgs(argv=None):
     parser.add_argument('--bin-factor', type=float, default=2.0,
                         help='the output micrograph is the movie binned by '
                              'this (default: %(default)s).')
+    parser.add_argument('--super-resolution', type=int, default=1,
+                        choices=(1, 2, 4),
+                        help='post-acquisition super resolution (Burton-Smith & '
+                             'Murata, IUCrJ 2026): every frame is pixel-doubled '
+                             'by nearest-neighbour replication before the '
+                             'alignment (each pixel becomes an N x N block of '
+                             'identical sub-pixels), the working pixel is N '
+                             'times smaller, and the frames are aligned and '
+                             'summed on that finer grid - the sub-pixel '
+                             'inter-frame drift diversifies the replicated '
+                             'sub-pixels into real information in the summed '
+                             'micrograph. 1 (the default) leaves the grid alone. '
+                             'Composes with --eer-upsampling.')
     parser.add_argument('--tol', type=float, default=DEFAULT_MC_TOLERANCE,
                         help='convergence tolerance, in unbinned px '
                              '(default: %(default)s).')
@@ -333,7 +354,7 @@ def writePlot(path, shifts, pixelSize):
     plt.close(fig)
 
 
-def _prefetchBatches(reader, path, frames, gain=None, shards=1):
+def _prefetchBatches(reader, path, frames, gain=None, shards=1, pasr=1):
     """ Decode, gain-correct and stack the movie on side threads.
 
     Two kinds of parallelism, because the movie is decoded on the side and
@@ -388,6 +409,15 @@ def _prefetchBatches(reader, path, frames, gain=None, shards=1):
                 batch = np.stack([frame / gain if gain is not None else frame
                                   for frame in
                                   (np.asarray(f, dtype=np.float32) for f in buffer)])
+                # Post-acquisition super resolution (see --super-resolution):
+                # nearest-neighbour pixel doubling, each detector pixel becoming
+                # a pasr x pasr block of identical sub-pixels. It runs here, on
+                # the producer thread and after the gain division, so the gain is
+                # applied at the native resolution it belongs to and the
+                # replication is hidden under the GPU like the decode is.
+                if pasr > 1:
+                    batch = np.repeat(np.repeat(batch, pasr, axis=1),
+                                      pasr, axis=2)
                 # put with a timeout, not forever: if the consumer has gone away
                 # (it raised, the movie was interrupted) the producer must be
                 # able to notice and leave, or it would sit on a full queue
@@ -498,13 +528,25 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
     mc.B_FACTOR_PATCH = B_FACTOR_PATCH
 
     path = entry['filename']
-    shape = reader.imageShape(path)
+    # The grid the reader delivers: native, or the EER event grid rendered finer
+    # by --eer-upsampling. The gain belongs to this grid (it is a detector
+    # response), and the super-resolution replication happens to the frames after
+    # the gain division - so the gain is matched to coreShape, not to the working
+    # shape the alignment runs on.
+    coreShape = reader.imageShape(path)
     nFrames = reader.numberOfFrames(path)
 
     if isEer(path):
         nFrames = min(nFrames, reader.eerFrames)
 
     frames = list(range(1, nFrames + 1))
+    # Post-acquisition super resolution (see --super-resolution): the frames are
+    # pixel-doubled by nearest-neighbour replication in _prefetchBatches, so the
+    # alignment, the sum and the output all live on this finer grid. Its pixel is
+    # params.pixelSize, already divided by the factor in main.
+    pasr = max(1, int(params.superResolution))
+    shape = coreShape if pasr == 1 else (coreShape[0] * pasr,
+                                         coreShape[1] * pasr)
     xcf = mc.Plane.xcf(shape)
     out = mc.Plane.binned(shape, params.binFactor)
 
@@ -537,16 +579,19 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
             gainT = np.flipud(gain)
         # An upsampled EER renders each detector pixel as a block of frames
         # pixels; the gain belongs to the detector pixel, so it grows the
-        # same way - a nearest-neighbour repeat, no interpolation invented.
-        if eerFactor > 1 and gainT.shape != shape:
-            if gainT.shape[0] * eerFactor == shape[0]:
+        # same way - a nearest-neighbour repeat, no interpolation invented. The
+        # super-resolution replication is deliberately NOT applied to the gain:
+        # it happens to the frames after the division (see _prefetchBatches), so
+        # the gain is only ever matched to the grid the reader delivers.
+        if eerFactor > 1 and gainT.shape != coreShape:
+            if gainT.shape[0] * eerFactor == coreShape[0]:
                 gainT = np.repeat(np.repeat(gainT, eerFactor, axis=0),
                                   eerFactor, axis=1)
             else:
                 raise ValueError(
                     'the gain reference (%s) does not match the frames (%s) '
-                    'of the upsampled movie %s'
-                    % (gainT.shape, shape, os.path.basename(path)))
+                    'of the movie %s'
+                    % (gainT.shape, coreShape, os.path.basename(path)))
 
     # The decode, the gain and the stack happen on shard threads (see
     # _prefetchBatches) so they overlap the GPU transform instead of queueing
@@ -564,7 +609,7 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
     row = 0
 
     for first, batch in _prefetchBatches(reader, path, frames, gainT,
-                                         shards=shards):
+                                         shards=shards, pasr=pasr):
         if stage < 2:
             continue
         crops = mc.fftAndCrop(batch, *planes)
@@ -696,17 +741,22 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
 
         writeMrc(os.path.join(outDir, root + suffix), img, pixOut, micDtype)
 
+    # The trajectory is reported exactly as it was measured: the physical
+    # displacement of every frame, the same sign on both axes (see the module
+    # docstring). The correction above ran with this same sign.
+    reportShifts = np.asarray(result['shifts'])
+
     # The drift plot is in angstroms of the input grid - how far the specimen
     # physically moved - which the resample does not change; it keeps the
     # ordinary binned pixel size.
     writePlot(os.path.join(outDir, root + MC_PLOT_SUFFIX),
-              np.asarray(result['shifts']),
+              reportShifts,
               params.pixelSize * params.binFactor)
     mark('write', t0)
 
     result = {
         'nFrames': nFrames,
-        'shifts': np.asarray(result['shifts']).tolist(),
+        'shifts': reportShifts.tolist(),
         'driftRms': float(result['driftRms']),
         'spikeRms': float(result['spikeRms']),
         'converged': bool(result['converged']),
@@ -732,7 +782,10 @@ def alignMovie(entry, reader, gain, gainRot, gainFlip, params, outDir,
     # are a deterministic function of these shifts and this grid, so
     # badPatches() rebuilds them.
     if params.hasPatches:
-        result['patchShifts'] = np.asarray(patch, dtype=np.float64).ravel().tolist()
+        # Reported exactly as measured, the same sign on both axes as the global
+        # trajectory. The patch centres are positions, not displacements, so
+        # they are not touched.
+        result['patchShifts'] = np.asarray(patch).ravel().tolist()
         result['patchGrid'] = [int(grid.patches[0]), int(grid.patches[1]),
                                int(grid.size[1]), int(grid.size[0]),
                                int(grid.plane.nx), int(grid.plane.ny),
@@ -820,6 +873,10 @@ def main(argv=None):
     if args.eer_upsampling > 1 and isEer(entries[0]['filename']):
         pixIn /= reader.eerFactorOf(entries[0]['filename'])
 
+    # Post-acquisition super resolution: the working pixel is the factor times
+    # smaller (the frames are pixel-doubled), exactly as for an upsampled EER.
+    pixIn /= args.super_resolution
+
     params = mc.MotionParams(
         pixelSize=pixIn,
         binFactor=args.bin_factor, tolerance=args.tol, group=args.group,
@@ -829,7 +886,8 @@ def main(argv=None):
         phaseOnly=args.phase_only,
         magMaj=args.mag_maj, magMin=args.mag_min, magAng=args.mag_ang,
         splitEvenOdd=args.split_even_odd,
-        dosePerFrame=args.dose_per_frame, kV=args.kv)
+        dosePerFrame=args.dose_per_frame, kV=args.kv,
+        superResolution=args.super_resolution)
 
     gain = loadGain(args.gain)
     aligned = 0
@@ -846,11 +904,13 @@ def main(argv=None):
                 'samplingRate': float(entry['samplingRate']),
                 'binFactor': args.bin_factor,
                 # the pixel the micrograph on disk really has: binned, mag
-                # resampled, and for an upsampled EER finer by the factor its
-                # events were rendered at (MotionCor3's GetFinalPixelSize).
+                # resampled, finer by the EER rendering factor and by the
+                # post-acquisition super-resolution factor (MotionCor3's
+                # GetFinalPixelSize, extended with the pixel doubling).
                 'micSamplingRate': float(entry['samplingRate'])
                 * args.bin_factor / pixScale
-                / reader.eerFactorOf(entry['filename']),
+                / reader.eerFactorOf(entry['filename'])
+                / args.super_resolution,
                 'nFrames': 0, 'shifts': None, 'ref': None, 'iterations': None,
                 'outShape': None, 'micrograph': None,
                 'error': None, 'reader': reader.name}

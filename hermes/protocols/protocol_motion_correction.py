@@ -29,12 +29,15 @@
  * A movie that already has its json and its micrograph is not aligned again,
    which is what makes Continue cheap.
 
- The shifts are stored as they were measured: the displacement of each frame
- from the first one, in unbinned px, in the orientation of the movie file.
- MotionCor3's TIFF input path reads the frames upside down and its log reports
- the negated displacement, so on TIFF movies both this protocol's micrographs
- and its shifts differ from MotionCor3's by that flip (and its sign): each is
- self-consistent, they are not interchangeable. See CHANGES.txt.
+ The shifts are stored as they were measured: the physical displacement of each
+ frame from the first one, in unbinned px, in the orientation of the movie file,
+ with the x and the y component carrying the very same meaning (a positive value
+ is the frame content sitting further along that axis). MotionCor3's log reports
+ the negated displacement and its TIFF path also reads the frames upside down,
+ so on TIFF movies its x and y do not mean the same thing as each other; this
+ protocol's do, which is why its global-shifts plot can look x-mirrored against
+ the motioncorr plugin's. Each is self-consistent, they are not interchangeable.
+ See CHANGES.txt.
 """
 import hashlib
 import json
@@ -140,10 +143,6 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         #: at all, and "done" must be measured in blocks then, not in the
         #: published rows a full run counts.
         self.blockDoneIds = set()
-        #: index of the last inserted batch step, so the next batch waits for
-        #: it: a block saturates the box by itself (see _insertBatchSteps),
-        #: two at once only steal from each other.
-        self._lastBatchStepId = None
         #: set when a block's program has returned, so the executor's poll
         #: collects and publishes that whole block once, instead of publishing
         #: each movie the moment its json appears (a database round trip per
@@ -377,6 +376,29 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                            'supports. The frames grow F times on each axis, so '
                            'so does the cost of reading and aligning them.')
 
+        form.addSection(label='Super resolution')
+        form.addParam('superResolution', params.BooleanParam, default=False,
+                      expertLevel=cons.LEVEL_ADVANCED,
+                      label='Post-acquisition super resolution (2x)',
+                      help='Pixel-double every frame by nearest-neighbour '
+                           'replication (each pixel becomes a 2x2 block of '
+                           'identical sub-pixels) before the alignment, halve '
+                           'the effective pixel size, and align and sum on that '
+                           'finer grid. The sub-pixel drift between frames then '
+                           'diversifies the replicated sub-pixels into real '
+                           'high-resolution information in the summed '
+                           'micrograph. Use it when the data already reaches (or '
+                           'is limited by) the physical Nyquist of the detector '
+                           'and there is inter-frame drift; the downstream CTF '
+                           'estimation, extraction and refinement then run at '
+                           'the halved pixel size (the output micrographs '
+                           'already carry it). It doubles the frames on each '
+                           'axis, so reading and aligning cost about four times. '
+                           'Composes with EER upsampling. Method: Burton-Smith & '
+                           'Murata, "Post-acquisition super resolution for '
+                           'cryo-electron microscopy", IUCrJ 13(5):589-605 '
+                           '(2026), https://dx.doi.org/10.1107/S2052252526005348.')
+
         form.addSection(label='Mag. correction')
         form.addParam('doMagCor', params.BooleanParam, default=False,
                       label='Correct anisotropic magnification?',
@@ -519,6 +541,11 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
                      % (self.scaleMaj.get(), self.scaleMin.get(),
                         self.angDist.get()))
 
+        # Post-acquisition super resolution: the frames are pixel-doubled by
+        # nearest-neighbour replication before the alignment (see the section).
+        if self.superResolution.get():
+            args += ' --super-resolution 2'
+
         # Two more sums from the same alignment: the odd and the even frames.
         if self.splitEvenOdd.get():
             args += ' --split-even-odd'
@@ -660,30 +687,25 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
             return newIds
 
     def _insertBatchSteps(self, newIds):
-        """ One step per batch of movies, each waiting for the previous one.
+        """ One step per batch of movies, all independent of each other.
 
-        The binary of a block saturates the box by itself - eight decode
-        threads plus the jax dispatch of the transform - so a second block
-        running alongside does not share the GPU, it shares the cores, the
-        memory bandwidth and the 15 GB of RAM, and both get slower (measured:
-        the decode of a movie ran at 2.2 s alone and stretched past 11 s with
-        a second block on the same box, the two processes asked for ~17 GB
-        against 15.7 GB and the kernel spent most of the CPU on page
-        faults). The batches of a run are the same shape of work one after
-        another, so the chain costs nothing.
+        Independence is what lets the run use several GPUs at once: the blocks
+        have no edge between them, so the executor hands one to a worker for
+        every free GPU (a Scipion thread on a multi-GPU box, or a separate job
+        per GPU through a SLURM queue), and the GPU slot of pyworkflow keeps
+        the number of blocks actually running at or below the number of cards
+        the run was given. With a single card that means the blocks still run
+        one after another - which is also the safe choice on one box, since a
+        block saturates the cores by itself and two blocks on one card would
+        only share memory bandwidth and slow each other down.
         """
         batchSize = max(1, self.batchSize.get())
-        previous = getattr(self, '_lastBatchStepId', None)
 
         for start in range(0, len(newIds), batchSize):
             batch = sorted(newIds[start:start + batchSize])
-            previous = self._insertFunctionStep(self.motionCorrectionStep,
-                                                batch,
-                                                prerequisites=[previous]
-                                                if previous else [],
-                                                needsGPU=self.usesGpu())
-
-        self._lastBatchStepId = previous
+            self._insertFunctionStep(self.motionCorrectionStep, batch,
+                                     prerequisites=[],
+                                     needsGPU=self.usesGpu())
 
         self.info('Inserted %d batch step(s) for %d new movie(s).'
                   % (int(np.ceil(len(newIds) / float(batchSize))), len(newIds)))
@@ -802,10 +824,12 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
     def _createOutputMovie(self, movie, result):
         """ The input movie carrying the alignment of its frames.
 
-        The shifts are stored as measured - the displacement of each frame
-        from the first one, in unbinned px, in the orientation of the movie
-        file - and re-anchored to the first frame, which is what Scipion
-        consumers of a MovieAlignment expect.
+        The shifts are the physical displacement of each frame from the first
+        one, in unbinned px, re-anchored to the first frame, which is what
+        Scipion consumers of a MovieAlignment expect. Both axes carry the same
+        meaning (see the module docstring); with post-acquisition super
+        resolution on they are in px of the pixel-doubled grid the frames were
+        aligned on.
         """
         shifts = np.asarray(result['shifts'], dtype=float)
         first = shifts[0]
@@ -891,9 +915,12 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         outputSet.copyInfo(self.inputMovies.get())
 
         if outputName == OUTPUT_MICROGRAPHS:
-            # The micrographs live on the binned grid.
+            # The micrographs live on the binned grid, finer by the
+            # super-resolution factor when it is on (the per-micrograph value
+            # the binary reports carries the same division).
             outputSet.setSamplingRate(self.samplingRate *
-                                      self.binFactor.get())
+                                      self.binFactor.get()
+                                      / self._superResolutionFactor())
 
         outputSet.setStreamState(Set.STREAM_OPEN)
         # Write the properties right away: an sqlite without them would be
@@ -1013,6 +1040,16 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         binary never spins up more threads than the run was given.
         """
         return max(1, self.numberOfThreads.get())
+
+    def _superResolutionFactor(self):
+        """ 2 when post-acquisition super resolution is on, else 1.
+
+        The pixel-doubling factor the binary runs at; the output micrographs are
+        this many times finer than the binned input, and their sampling rate is
+        divided by it (the per-micrograph value the binary reports carries the
+        same division, this is the set-level default).
+        """
+        return 2 if self.superResolution.get() else 1
 
     def _deviceArgs(self):
         """ The device part of the command line, and nothing else.
@@ -1182,12 +1219,21 @@ class HermesProtMotionCorrection(HermesStreamingBase, ProtStreamingBase,
         return summary
 
     def _methods(self):
-        return ['The motion of %d movie(s) was corrected with the MotionCor3 '
-                'algorithm (iterative alignment on a Fourier-cropped grid%s), '
-                'reading the frames with %s in batches of %d movie(s), and '
-                'their frames summed into micrographs binned x%.2f.'
-                % (len(self.results),
-                   ' plus a %dx%d patch grid' % (self.patchX.get(),
-                                                 self.patchY.get())
-                   if self.patchX.get() > 1 and self.patchY.get() > 1 else '',
-                   READER_VITRIO, self.batchSize.get(), self.binFactor.get())]
+        methods = ['The motion of %d movie(s) was corrected by the iterative '
+                   'alignment of the frames on a Fourier-cropped grid '
+                   '[zheng2017motioncor2]%s, reading them with %s in batches of '
+                   '%d movie(s), and summing their frames into micrographs '
+                   'binned x%.2f.'
+                   % (len(self.results),
+                      ' plus a %dx%d patch grid' % (self.patchX.get(),
+                                                    self.patchY.get())
+                      if self.patchX.get() > 1 and self.patchY.get() > 1 else '',
+                      READER_VITRIO, self.batchSize.get(), self.binFactor.get())]
+
+        if self.superResolution.get():
+            methods.append('Every frame was pixel-doubled by nearest-neighbour '
+                           'replication before the alignment, and the frames '
+                           'were aligned and summed on that finer grid at half '
+                           'the pixel size [smith2026pasr].')
+
+        return methods

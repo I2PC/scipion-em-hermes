@@ -142,6 +142,12 @@ class TestMotionCorrection(BaseTest):
             xshifts, yshifts = alignment.getShifts()
             self.assertEqual(len(xshifts), N_FRAMES)
 
+            # The shifts the protocol publishes are the physical displacement of
+            # each frame from the first, the same sign on both axes (see the
+            # protocol docstring). The frames were written with a phase ramp of
+            # -(dx,dy), which moves their content by +(dx,dy), and that is what
+            # the alignment measures and reports - so the recovered shifts track
+            # the truth directly on x and on y alike.
             dx = np.array(xshifts) - (np.array(truth)[:, 0] - truth[0][0])
             dy = np.array(yshifts) - (np.array(truth)[:, 1] - truth[0][1])
             self.assertLess(np.sqrt(np.mean(dx ** 2 + dy ** 2)), 0.5,
@@ -174,6 +180,41 @@ class TestMotionCorrection(BaseTest):
             self.assertGreaterEqual(getattr(mic, ATTR_MC_DRIFT).get(), 0.0)
             self.assertGreaterEqual(getattr(mic, ATTR_MC_UNMODELLED).get(),
                                     0.0)
+
+    def test_super_resolution_halves_the_pixel(self):
+        """ Post-acquisition super resolution: the frames are pixel-doubled, so
+        the micrograph is twice as large on each axis and its pixel is halved,
+        and the alignment still recovers the same trajectory.
+        """
+        prot = self.runCorrection(superResolution=True)
+
+        # The set declares the halved pixel, not the binned input.
+        self.assertAlmostEqual(prot.outputMicrographs.getSamplingRate(),
+                               PIXEL_SIZE * BIN_FACTOR / 2.0)
+
+        for mic in prot.outputMicrographs:
+            self.assertAlmostEqual(mic.getSamplingRate(),
+                                   PIXEL_SIZE * BIN_FACTOR / 2.0)
+
+            import mrcfile
+            with mrcfile.open(mic.getFileName()) as mrc:
+                ny, nx = mrc.data.shape[-2:]
+
+            # the working grid is DIM x 2, binned by BIN_FACTOR
+            self.assertEqual((ny, nx), (int(DIM * 2 / BIN_FACTOR),
+                                        int(DIM * 2 / BIN_FACTOR)))
+
+        # The doubling must not break the alignment: the recovered shifts are in
+        # px of the finer grid, so the truth (in native px) is half of them.
+        for movie in prot.outputMovies:
+            truth = self.truth[movie.getObjId()]
+            xshifts, yshifts = movie.getAlignment().getShifts()
+            dx = np.array(xshifts) / 2.0 - (np.array(truth)[:, 0] - truth[0][0])
+            dy = np.array(yshifts) / 2.0 - (np.array(truth)[:, 1] - truth[0][1])
+            self.assertLess(np.sqrt(np.mean(dx ** 2 + dy ** 2)), 0.5,
+                            'movie %d: rms shift error %.3f native px'
+                            % (movie.getObjId(),
+                               np.sqrt(np.mean(dx ** 2 + dy ** 2))))
 
     def test_the_patch_stage_also_produces(self):
         prot = self.runCorrection(patchX=2, patchY=2)

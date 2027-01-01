@@ -109,6 +109,11 @@ class MotionParams:
     #: pixel size) the sum is dose weighted, MotionCor3's -FmDose and -kV
     dosePerFrame: float = 0.0
     kV: float = 0.0
+    #: post-acquisition super resolution (Burton-Smith & Murata, IUCrJ 2026):
+    #: every frame is pixel-doubled by nearest-neighbour replication by this
+    #: factor before the alignment, the working pixel is this many times
+    #: smaller, and the sum lands on the finer grid. 1 leaves the grid alone.
+    superResolution: int = 1
 
     @property
     def hasPatches(self) -> bool:

@@ -188,14 +188,34 @@
   the ice-detected ones MotionCor3 relocates to: agreement there is a known
   open item, and the global stage alone is offered (Patches 0 0) for the cases
   where it is enough.
-* Orientation, which is a deliberate difference and not an accident:
+* Orientation and shift sign, a deliberate difference and not an accident:
   MotionCor3 reads TIFF movies with the rows flipped (its MRC path does not
   flip) and its log reports the negated displacement, so its micrographs and
   its shifts live in that flipped frame. hermes reads the movie as it is and
-  reports the displacement of each frame from the first, in the orientation of
-  the file; the MovieAlignment and the micrograph it publishes are consistent
-  with each other and with the movie, but they are NOT pixel-comparable with
-  MotionCor3's output for TIFF movies.
+  reports the PHYSICAL displacement of each frame from the first, in the
+  orientation of the file, with the x and the y component carrying the very same
+  meaning (a positive value is the frame content sitting further along that
+  axis). The consequence, checked against the real MC3 on a movie of known
+  drift: MC3's own reported x and y do NOT mean the same thing as each other on
+  TIFF (its x is the correction, its y is the drift, because its TIFF frame is
+  flipped only in y), so no self-consistent convention can match MC3 on both
+  axes at once. hermes keeps its x and y consistent, which is why its
+  global-shifts plot can look x-mirrored against the motioncorr plugin's; the
+  MovieAlignment and the micrograph are consistent with each other and with the
+  movie, but they are NOT pixel-comparable with MotionCor3's output for TIFF.
+* Post-acquisition super resolution (superResolution, advanced): the option of
+  Burton-Smith & Murata (IUCrJ 13(5):589-605, 2026). Every frame is pixel-doubled
+  by nearest-neighbour replication (each detector pixel becomes a 2x2 block of
+  identical sub-pixels) before the alignment, the effective pixel size is halved,
+  and the frames are aligned and summed on that finer grid; the sub-pixel drift
+  between frames diversifies the replicated sub-pixels into real high-resolution
+  information in the summed micrograph. The replication runs on the producer
+  thread, after the gain division (so the gain stays at the native resolution it
+  belongs to), and it composes with EER upsampling: the output micrograph is
+  finer by eerFactor x 2 and its sampling rate carries both divisions. The
+  downstream CTF, extraction and refinement then run at the halved pixel size,
+  which the output set already declares. Off by default; when on it doubles the
+  frames on each axis, so reading and aligning cost about four times.
 * The frames of a movie are transformed once, in chunks, and each chunk's
   transform is cropped onto the alignment grid and the output grid inside a
   single jax computation and handed to the host straight away: the raw transform

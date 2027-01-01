@@ -149,7 +149,14 @@ def selectBackend(device=DEVICE_AUTO, gpuIds=(), memFraction=None):
     """
     gpuIds = [int(g) for g in gpuIds]
 
-    if gpuIds:
+    if gpuIds and 'CUDA_VISIBLE_DEVICES' not in os.environ:
+        # The ids come through %(GPU)s as PHYSICAL ids, but only when the run
+        # is local. Through a queue the job template has already put the one
+        # allocated GPU into CUDA_VISIBLE_DEVICES (so it shows up here as
+        # device 0), and pyworkflow has rebased %(GPU)s to 0 for it - overriding
+        # that with the physical ids would point at a card the job does not own.
+        # A value already in the environment is therefore the scheduler's word
+        # and wins over the command line.
         os.environ['CUDA_VISIBLE_DEVICES'] = ','.join(str(g) for g in gpuIds)
 
     if device == DEVICE_CPU:

@@ -153,8 +153,8 @@ ATTR_USING_EXPERIMENTAL = '_USING_EXPERIMENTAL_DOSE'
 # they reach the set's table as columns the way the dose numbers do (a label or
 # a comment is not a column).
 # ---------------------------------------------------------------------------
-ATTR_MC_DRIFT = '_DRIFT_PX'
-ATTR_MC_UNMODELLED = '_UNMODELLED_PX'
+ATTR_MC_DRIFT = '_drift_px'
+ATTR_MC_UNMODELLED = '_unmodelled_px'
 
 DOSE_PLOT = 'dose_analysis_plot.png'
 DOSE_DIFF_PLOT = 'dose_analysis_diff_plot.png'
