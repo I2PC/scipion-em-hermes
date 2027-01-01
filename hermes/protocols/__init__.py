@@ -15,5 +15,6 @@ from .protocol_ctf_estimation import HermesProtCtfEstimation
 from .protocol_extract_particles import HermesProtExtractParticles
 from .protocol_movie_dose_analysis import HermesProtMovieDoseAnalysis
 from .protocol_movie_gain import HermesProtMovieGain
+from .protocol_movie_max_shift import HermesProtMovieMaxShift
 from .protocol_motion_correction import HermesProtMotionCorrection
 from .protocol_trigger_data import HermesProtTriggerData

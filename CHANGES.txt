@@ -520,3 +520,29 @@
   and a summary reading the counters of the run saw them at zero and said
   "No CTF has been judged yet" over a finished run that had just accepted 24
   micrographs. xmipp's summaries read their outputs for exactly this reason.
+* Movie maxshift protocol (HermesProtMovieMaxShift): which of the motion
+  corrected movies deserve to reach the reconstruction, judged on the
+  alignment they already carry. It reads no pixel - only the shifts the
+  motion correction stored on every movie - so it is the first judgement
+  protocol of the plugin with no program in hermes/bin. The two numbers
+  are xmipp's: the largest step between two consecutive frames, which is
+  what a sudden jump looks like (10 A by default), and the total travel
+  along the whole trajectory, which is what the drift looks like (45 A by
+  default), both in Angstroms; and so are the four ways of rejecting -
+  by frame, by whole movie, by both at once, by either, the last being
+  xmipp's default too. A movie with nothing to measure passes: no
+  alignment, an empty shift list or a single frame, the same guard xmipp
+  puts on the shift lists.
+* It streams like the rest of the plugin - one judged block per step, the
+  verdict of every movie a small json so a Continue judges only what is
+  left, the summary counted from the outputs and the verdicts and not from
+  counters a reload loses. The movies split into accepted and discarded,
+  and the micrographs of the parent motion correction follow their movie
+  (the dose weighted set too, when it exists), so the discarded movies
+  take their micrographs out of the pipeline with them; a discarded item
+  is disabled and carries the reason it was discarded in its comment.
+  Unlike xmipp, which polls the alignment of the movies by file date, the
+  blocks arrive through the streaming machinery, and its two output sets
+  of micrographs are really two - the discarded one shares its name with
+  the accepted one in the xmipp protocol, and everything written to it
+  lands in the accepted set.
