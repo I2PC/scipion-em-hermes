@@ -96,13 +96,14 @@ class Ctf:
                  "defocus_2", "astigmatism_azimuth", "additional_phase_shift",
                  "amplitude_contrast", "precomputed_amplitude_contrast_term",
                  "lowest_frequency_for_fitting",
-                 "highest_frequency_for_fitting", "astigmatism_tolerance")
+                 "highest_frequency_for_fitting", "astigmatism_tolerance",
+                 "bfactor")
 
     def __init__(self, voltage_kv, cs_mm, amplitude_contrast,
                  defocus_1_angstroms, defocus_2_angstroms, azimuth_degrees,
                  min_resolution, max_resolution,
                  astigmatism_tolerance_angstroms, pixel_size,
-                 additional_phase_shift=0.0):
+                 additional_phase_shift=0.0, bfactor=0.0):
         f32 = np.float32
         self.pixel_size = f32(pixel_size)
         self.wavelength = wavelength_angstroms(voltage_kv) / self.pixel_size
@@ -126,6 +127,10 @@ class Ctf:
         self.lowest_frequency_for_fitting = f32(1.0 / min_resolution) * self.pixel_size
         self.highest_frequency_for_fitting = f32(1.0 / max_resolution) * self.pixel_size
         self.astigmatism_tolerance = f32(astigmatism_tolerance_angstroms) / self.pixel_size
+        # The decay of the envelope, in A^2.  0.0 (the default) is no decay at
+        # all, and it is what keeps the model identical to the ctffind 4.1.14
+        # one the defoci were verified against.
+        self.bfactor = f32(bfactor)
 
     # -- state -------------------------------------------------------------
     def set_defocus(self, defocus_1_px, defocus_2_px, azimuth_rad):
@@ -169,10 +174,33 @@ class Ctf:
         return self.phase_shift_given_squared_frequency_and_defocus(
             s2_px, self.defocus_given_azimuth(azimuth_rad))
 
+    def envelope(self, s2_px):
+        """ The decay of the CTF, ``exp(-B * s^2 / 4)``, with ``s`` in 1/A and
+        ``B`` in A^2 (the convention of ``volume_correct_bfactor.h`` and of the
+        B-factor reports of the single-particle refinements).
+
+        Radial: a B-factor does not know about astigmatism.  With the default
+        ``bfactor = 0`` it is exactly 1 everywhere, which is what keeps this
+        model the ctffind 4.1.14 one the defoci were verified against.
+        """
+        if self.bfactor == np.float32(0.0):
+            return np.ones_like(np.asarray(s2_px, dtype=np.float64))
+        # s2_px is in (cycles/pixel)^2; the envelope is written in 1/Angstrom,
+        # and a frequency in cycles/pixel is a frequency in 1/Angstrom divided
+        # by the pixel size (A/pixel).
+        ps = float(self.pixel_size)
+        s2_a2 = np.asarray(s2_px, dtype=np.float64) / (ps * ps)
+        return np.exp(-float(self.bfactor) * s2_a2 / np.float64(4.0))
+
     def evaluate(self, s2_px, azimuth_rad):
-        """ctf.cpp:378-381 -- ``-sin(chi)``.  There is no envelope of any kind."""
-        return -np.sin(self.phase_shift_given_squared_frequency_and_azimuth(
-            s2_px, azimuth_rad))
+        """ctf.cpp:378-381 -- ``-sin(chi)``, times the envelope when a
+        B-factor is set.  The *fit* never calls this (its figures of merit use
+        ``|sin(chi)|`` directly, exactly as the C does), so a B-factor changes
+        what the model *predicts*, never what the fit *measures*."""
+        return (-np.sin(
+            self.phase_shift_given_squared_frequency_and_azimuth(
+                s2_px, azimuth_rad))
+            * self.envelope(s2_px))
 
     # -- the shape of chi  (ctf.cpp:147-243) ---------------------------------
     #
@@ -639,6 +667,173 @@ def renormalize_spectrum_for_diagnostics(spectrum, ctf, box_size):
     return spec
 
 
+# --------------------------------------------------------------------------
+# the B-factor and the four micrograph-quality numbers of the SetOfCTF
+# --------------------------------------------------------------------------
+
+def maximum_bfactor(pixel_size, max_resolution):
+    """ The B-factor that would make the envelope exactly 0.1 at ``1/max_resolution``.
+
+    The estimator is clamped to this so that the *predicted* CTF -- the one the
+    diagnostic PSD draws -- cannot have decayed below a tenth of its height
+    before the worst resolution the fit is asked to reach: a too-high B-factor
+    would otherwise pull the whole predicted PSD down to zero.
+    """
+    return float(np.log(10.0)) * 4.0 * float(max_resolution) ** 2
+
+
+def envelope_resolution_angstroms(bfactor):
+    """ The resolution at which ``exp(-B s^2 / 4)`` has dropped to 10 % of its
+    maximum: ``sqrt(B / (4 ln 10))``.  0.0 when there is no decay to speak of,
+    the same "no value" sentinel the FRC resolution uses.
+    """
+    bfactor = float(bfactor)
+
+    if bfactor <= 1.0e-6:
+        return 0.0
+    return float(np.sqrt(bfactor / (4.0 * np.log(10.0))))
+
+
+def estimate_bfactor_from_power(power, pixel_size, min_resolution,
+                                max_resolution):
+    """ The effective B-factor of a power spectrum, in A^2.
+
+    The radial mean of the power is fitted, in the log, against the squared
+    frequency, ``log P = a + b s^2``: a decaying envelope ``exp(-B s^2 / 4)``
+    makes the *power* decay as ``exp(-B s^2 / 2)``, so ``b = -B/2`` and
+    ``B = -2b``.  The fit is a straight line in ``s^2`` over the fitting
+    window, which is what makes it the *average* decay there (an "effective"
+    B-factor): a sample whose power decays as a power law rather than a
+    Gaussian does not have a true B-factor at all, and this is the number that
+    describes it the way the single-particle refinements would.
+
+    A non-decaying spectrum gives 0.0, and the answer is never allowed past
+    :func:`maximum_bfactor`, which is what keeps the predicted PSD from
+    collapsing to zero.
+    """
+    power = np.asarray(power, dtype=np.float64)
+    size = int(power.shape[0])
+    centre = size // 2
+    rows, cols = np.mgrid[0:size, 0:size]
+    radius_px = np.sqrt((rows - centre).astype(np.float64) ** 2
+                        + (cols - centre).astype(np.float64) ** 2)
+    bins = np.clip(np.floor(radius_px).astype(np.int64), 0, size)
+    counts = np.bincount(bins.ravel(), minlength=size + 1)
+    total = np.bincount(bins.ravel(), weights=power.ravel(), minlength=size + 1)
+    radial = np.where(counts > 0, total / np.maximum(counts, 1), 0.0)
+
+    # Bin k holds the frequency k / size in cycles/pixel; a frequency in
+    # cycles/pixel is a frequency in 1/Angstrom times the pixel size, so
+    # dividing by it takes you to 1/Angstrom.
+    frequency = (np.arange(size + 1, dtype=np.float64)
+                 / float(size)) / float(pixel_size)
+    keep = (frequency >= 1.0 / float(min_resolution)) \
+        & (frequency <= 1.0 / float(max_resolution))
+    keep &= radial > 0.0
+
+    if np.count_nonzero(keep) < 8:
+        return 0.0
+
+    s2 = (frequency[keep] ** 2).astype(np.float64)
+    log_power = np.log(radial[keep])
+    slope = float(np.polyfit(s2, log_power, 1)[0])
+    bfactor = -2.0 * slope
+
+    return float(np.clip(bfactor, 0.0,
+                         maximum_bfactor(pixel_size, max_resolution)))
+
+
+def iciness_of_power(power, pixel_size):
+    """ The energy ratio of the two rings next to 4 A, as xmipp's
+    ``evaluateIceness`` computes it: the mean power of the 4.0-3.6 A ring over
+    the mean power of the 4.4-4.0 A ring, on the raw (power) spectrum.
+
+    The power of a clean micrograph decays with the frequency, so the ratio
+    is below 1; a diffraction (ice) crystal adds energy at the high-frequency
+    ring and pushes it above 1 -- xmipp rejects its own micrographs at 1.03.
+    0.0 when the pixel is too coarse to even hold the 3.6 A ring
+    (``pixel_size > 1.8``), -1 when a ring is empty.
+    """
+    power = np.asarray(power, dtype=np.float64)
+    pixel_size = float(pixel_size)
+
+    if pixel_size > 1.8:
+        return 0.0
+
+    size = int(power.shape[0])
+    centre = size // 2
+    radius_44 = int(np.floor(size * pixel_size / 4.4))
+    radius_40 = int(np.floor(size * pixel_size / 4.0))
+    radius_36 = int(np.floor(size * pixel_size / 3.6))
+
+    rows, cols = np.mgrid[0:size, 0:size]
+    radius_sq = (rows - centre).astype(np.float64) ** 2 \
+        + (cols - centre).astype(np.float64) ** 2
+    # The 4.4-4.0 A ring, then the 4.0-3.6 A one, both strictly inside the
+    # outer radius of the one below -- the exact if/else of the C.
+    lower_ring = (radius_sq > radius_44 ** 2) & (radius_sq < radius_40 ** 2)
+    upper_ring = (radius_sq >= radius_40 ** 2) & (radius_sq < radius_36 ** 2)
+
+    if not np.any(lower_ring) or not np.any(upper_ring):
+        return -1.0
+
+    lower_mean = float(power[lower_ring].mean())
+    upper_mean = float(power[upper_ring].mean())
+
+    if lower_mean <= 0.0:
+        return -1.0
+    return upper_mean / lower_mean
+
+
+def correlation_first_to_third_zero(spectrum, ctf, box_size):
+    """ The 2-D Pearson correlation of the fitted spectrum with the *squared*
+    (damped) CTF, over the annulus between the first and the third CTF zero --
+    xmipp's ``ctfCritCorr13``.
+
+    The zeros are where the undamped CTF of the astigmatism azimuth crosses
+    zero; the annulus is radial (the per-direction version of the C sits
+    behind a dead ``#ifdef``).  The model is squared, as in the C, and it
+    carries the envelope, so a decaying micrograph is measured against the
+    decayed prediction.  0.0 when the annulus is degenerate or empty.
+    """
+    spectrum = np.asarray(spectrum, dtype=np.float64)
+    size = int(box_size)
+    centre = size // 2
+    rows, cols = np.mgrid[0:size, 0:size]
+    i = (cols - centre).astype(np.float64) / float(size)
+    j = (rows - centre).astype(np.float64) / float(size)
+    s2 = i * i + j * j
+    azimuth = float(ctf.astigmatism_azimuth)
+
+    first = float(np.sqrt(ctf.return_squared_spatial_frequency_of_a_zero(
+        1, np.float32(azimuth))))
+    third = float(np.sqrt(ctf.return_squared_spatial_frequency_of_a_zero(
+        3, np.float32(azimuth))))
+
+    if first <= 0.0 or third <= first:
+        return 0.0
+
+    keep = (s2 >= first * first) & (s2 <= third * third)
+    values = spectrum[keep]
+
+    if values.size < 16:
+        return 0.0
+
+    model = (ctf.evaluate(s2[keep],
+                          np.arctan2(j[keep], i[keep])) ** 2).astype(np.float64)
+    value_mean = float(values.mean())
+    model_mean = float(model.mean())
+    value_sigma = float(np.sqrt(np.abs((values ** 2).mean()
+                                       - value_mean * value_mean)))
+    model_sigma = float(np.sqrt(np.abs((model ** 2).mean()
+                                       - model_mean * model_mean)))
+
+    if value_sigma <= 1.0e-8 or model_sigma <= 1.0e-8:
+        return 0.0
+    return float(((values * model).mean() - value_mean * model_mean)
+                 / (value_sigma * model_sigma))
+
+
 def _savgol_centre(points_x, points_y, width=7, order=2):
     """ ctffind's ``FitSavitzkyGolayToData`` (sg_width 7, sg_order 2), reduced
     to what the diagnostic needs: each point replaced by a local degree-2
@@ -832,9 +1027,13 @@ def compute_average_spectrum(micrograph, pixel_size, box_size, min_resolution,
                              max_resolution):
     """Reproduce the spectrum ctffind fits against (ctffind.cpp:1079-1212).
 
-    Returns ``(average_spectrum, average_spectrum_masked, pixel_size_for_fitting)``:
-    two ``box_size`` x ``box_size`` float32 arrays with the origin at
-    ``(N//2, N//2)``, the second cosine-masked for the 1D stage.
+    Returns ``(average_spectrum, average_spectrum_masked, pixel_size_for_fitting,
+    raw_power)``: the first two are ``box_size`` x ``box_size`` float32 arrays
+    with the origin at ``(N//2, N//2)``, the second cosine-masked for the 1D
+    stage; ``raw_power`` is the plain ``|F|^2`` before any background
+    subtraction or normalisation, which is what the B-factor and the iciness
+    are measured from (both of them characterise the *whole* power spectrum,
+    not the contrast the fit is left with).
 
     There is **no tiling** in 4.1.14 -- the whole micrograph is transformed and
     the central ``box_size`` of its amplitude spectrum is used.
@@ -846,6 +1045,9 @@ def compute_average_spectrum(micrograph, pixel_size, box_size, min_resolution,
     spectrum, pixel_size_for_fitting = _amplitude_spectrum(
         image, pixel_size, box_size)
     box = spectrum.shape[0]
+    # The raw power, before the sigma normalisation and the background
+    # subtraction below: the B-factor and the iciness are read off it.
+    raw_power = (spectrum.astype(np.float32) ** 2)
 
     minimum_radius = box * pixel_size_for_fitting / min_resolution
     average, sigma = _average_and_sigma_in_spectrum(
@@ -871,7 +1073,7 @@ def compute_average_spectrum(micrograph, pixel_size, box_size, min_resolution,
         spectrum.copy(),
         box * pixel_size_for_fitting / max(max_resolution, 8.0),
         box * pixel_size_for_fitting / max(max_resolution, 4.0))
-    return spectrum, masked, float(pixel_size_for_fitting)
+    return spectrum, masked, float(pixel_size_for_fitting), raw_power
 
 
 # --------------------------------------------------------------------------
@@ -1165,7 +1367,7 @@ def estimate_ctf(micrograph, pixel_size, voltage_kv, cs_mm, amplitude_contrast,
                  min_defocus=5000.0, max_defocus=50000.0, defocus_step=100.0,
                  astigmatism_tolerance=-100.0, find_phase_shift=False,
                  min_phase_shift=0.0, max_phase_shift=0.0, phase_shift_step=0.5,
-                 return_diagnostics=False):
+                 estimate_bfactor=True, return_diagnostics=False):
     """Estimate the CTF of one micrograph the way ctffind 4.1.14 does.
 
     ``astigmatism_tolerance`` is in Angstroms; a negative value is ctffind's own
@@ -1175,9 +1377,19 @@ def estimate_ctf(micrograph, pixel_size, voltage_kv, cs_mm, amplitude_contrast,
     azimuth in degrees within [-90, 90], the phase shift in radians, the
     cross-correlation and the fitted resolution -- the same seven numbers, in the
     same order and conventions, as ctffind's result line.
+
+    ``estimate_bfactor`` (default true) adds four more: the effective
+    B-factor of the power spectrum (A^2) and the three quality numbers built
+    on it -- the resolution at which the envelope has dropped to a tenth, the
+    correlation of the fit between the first and the third CTF zero, and the
+    4.0-3.6 / 4.4-4.0 A energy ratio.  The B-factor is read off the power
+    spectrum *after* the ctffind fit, so it never moves the defoci: with it on,
+    the defoci are the very same ctffind would report, and it only changes what
+    the model then *predicts* (the diagnostic PSD is drawn with the decay).
     """
-    spectrum, masked, pixel_size_for_fitting = compute_average_spectrum(
-        micrograph, pixel_size, box_size, min_resolution, max_resolution)
+    spectrum, masked, pixel_size_for_fitting, raw_power = \
+        compute_average_spectrum(
+            micrograph, pixel_size, box_size, min_resolution, max_resolution)
     ps = pixel_size_for_fitting
 
     # Step 0: the CTF, and the frequency window the 2D score keeps forever.
@@ -1249,15 +1461,30 @@ def estimate_ctf(micrograph, pixel_size, voltage_kv, cs_mm, amplitude_contrast,
         ctf.set_additional_phase_shift(refined[3])
     ctf.enforce_convention()
 
+    bfactor = 0.0
+    if estimate_bfactor:
+        bfactor = estimate_bfactor_from_power(raw_power, ps, min_resolution,
+                                              max_resolution)
+
     # Step 5: the reported resolution.  The diagnostics run on the spectrum
     # *after* the renormalisation block (ctffind.cpp:1689-1720), which runs
-    # after the fit and before any of the avrot curves are computed.  Imported
-    # lazily because ctfdiagnose builds on this module.
+    # after the fit and before any of the avrot curves are computed, and on
+    # the *undamped* model: the reported resolution stays ctffind's number,
+    # the envelope's own resolution is reported separately.  Imported lazily
+    # because ctfdiagnose builds on this module.
     diag_spectrum = renormalize_spectrum_for_diagnostics(spectrum, ctf,
                                                          int(box_size))
     from hermes.lib import ctfdiagnose
     resolution, diagnostics = ctfdiagnose.estimated_resolution(
         diag_spectrum, ctf, ps, int(box_size))
+
+    # The B-factor is read off the raw power after the fit, and it is applied
+    # only after the resolution is measured: it never feeds back into the
+    # defoci or into the reported resolution (both stay ctffind's), it only
+    # changes what the model *predicts* from here on -- the diagnostic PSD is
+    # drawn damped, and the correlation between the first and the third zero
+    # is measured against the decayed CTF.
+    ctf.bfactor = np.float32(bfactor)
 
     result = {
         "defocus1": float(ctf.defocus_1) * ps,
@@ -1271,6 +1498,10 @@ def estimate_ctf(micrograph, pixel_size, voltage_kv, cs_mm, amplitude_contrast,
         "azimuthEstimate": float(azimuth_estimate),
         "boxSize": int(box_size),
         "pixelsInFit": comparison_2d.number_of_values,
+        "bfactor": bfactor,
+        "envelopeResolution": envelope_resolution_angstroms(bfactor),
+        "corr13": correlation_first_to_third_zero(spectrum, ctf, int(box_size)),
+        "iciness": iciness_of_power(raw_power, ps),
     }
     if return_diagnostics:
         result.update({"spectrum": spectrum, "maskedSpectrum": masked,

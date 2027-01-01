@@ -200,7 +200,11 @@ class TestCtfEstimation(BaseTest):
             return reports
 
         for fileName in sorted(os.listdir(path)):
-            if not fileName.endswith('.json'):
+            # The manifests of the batches share the directory - and a name
+            # like manifest_1_2_3.json would otherwise be read as the report
+            # of micrograph 123, since int() accepts underscores.
+            if not (fileName.startswith('micrograph_')
+                    and fileName.endswith('.json')):
                 continue
 
             with open(os.path.join(path, fileName)) as handle:
@@ -211,6 +215,7 @@ class TestCtfEstimation(BaseTest):
 
     # --------------------------------- the run ------------------------------
     def test_every_micrograph_is_estimated(self):
+        from ..objects import HermesCTFModel
         prot = self.newCtf()
         self.launchProtocol(prot)
 
@@ -276,6 +281,56 @@ class TestCtfEstimation(BaseTest):
             # And the json of the program is there, which is the other half of
             # the contract: a Continue reads these.
             self.assertIn(micId, self.reports(prot))
+            # The four quality numbers, fields of the hermes model in small
+            # letters. They survive the round through the sqlite of the set,
+            # which is what this reads.
+            self.assertIsInstance(ctfModel, HermesCTFModel,
+                                  'the set does not carry the hermes model')
+            self.assertGreaterEqual(ctfModel.getBfactor(), 0.0)
+            corr13 = ctfModel.getCorr13()
+            self.assertGreaterEqual(corr13, -1.0)
+            self.assertLessEqual(corr13, 1.0)
+            self.assertGreater(ctfModel.getIciness(), 0.0,
+                               'the pixel size of the test micrographs holds '
+                               'the 3.6 A ring, so iciness was measurable')
+
+            if ctfModel.getBfactor() > 0.0:
+                self.assertGreater(
+                    ctfModel.getEnvelopeResolution(), 0.0,
+                    'a decaying model must say where it stops')
+
+    # --------------------------------- the guess ----------------------------
+    def test_a_previous_estimation_restricts_the_search(self):
+        """ The xmipp trick: a second pass starts from the defoci another
+        estimation measured and searches only their neighbourhood. Here the
+        first pass plays the other algorithm; what matters is that the search
+        of the second one ran over the window (the json says so) and that it
+        still found the truth the full range found. """
+        prot = self.newCtf()
+        self.launchProtocol(prot)
+
+        again = self.newCtf(previousCtf=prot.outputCTF,
+                            defocusNeighborhood=1000.0)
+        self.launchProtocol(again)
+
+        reports = self.reports(again)
+        self.assertEqual(len(reports), N_MICS)
+
+        for micId, report in sorted(reports.items()):
+            truthU, truthV, _ = DEFOCI[micId - 1]
+            self.assertIsNotNone(
+                report.get('defocusSearchRange'),
+                'micrograph %d was searched over the full range although the '
+                'previous set knows its defocus' % micId)
+            low, high = report['defocusSearchRange']
+            self.assertGreaterEqual(low, 4000.0 - 1e-6)
+            self.assertLessEqual(high, 20000.0 + 1e-6)
+            self.assertLessEqual(low, truthV,
+                                 'the window does not cover the truth')
+            self.assertGreaterEqual(high, truthU,
+                                    'the window does not cover the truth')
+            self.assertAlmostEqual(report['defocus1'], truthU, delta=TOLERANCE)
+            self.assertAlmostEqual(report['defocus2'], truthV, delta=TOLERANCE)
 
     def test_one_batch_is_one_step(self):
         """ Batching really batches: N micrographs and a batch of N are one step
@@ -479,6 +534,152 @@ class TestCtfRangeWizard(unittest.TestCase):
                           'with no micrographs there is no sampling rate to '
                           'quote, and the wizard reads this None as the order '
                           'to warn instead of opening the dialog')
+
+
+class TestBfactorAndQualityNumbers(unittest.TestCase):
+    """ The four numbers the estimation adds besides the defoci (ctfcore):
+    the effective B-factor read off the power spectrum, the resolution of its
+    envelope, the iciness and the correlation between the first and the third
+    CTF zero. Pure numpy - synthetic spectra with known answers. """
+
+    @staticmethod
+    def squaredFrequency(size=512, pixel_size=1.0):
+        """ s^2 in 1/Angstrom^2 on the spectrum grid: bin k holds k/size
+        cycles/pixel, and a frequency in cycles/pixel is the frequency in
+        1/Angstrom times the pixel size. """
+        rows, cols = np.mgrid[0:size, 0:size]
+        centre = size // 2
+        return ((rows - centre) ** 2 + (cols - centre) ** 2).astype(np.float64) \
+            / (float(size) * float(pixel_size)) ** 2
+
+    def test_a_known_bfactor_is_read_off_the_power(self):
+        from ..lib.ctfcore import estimate_bfactor_from_power
+        # A decay exp(-B s^2 / 4) of the amplitude makes the power decay as
+        # exp(-B s^2 / 2): build exactly that, and ask for B back.
+        power = np.exp(-150.0 * self.squaredFrequency() / 2.0)
+        self.assertAlmostEqual(
+            estimate_bfactor_from_power(power, 1.0, 30.0, 5.0), 150.0,
+            delta=4.0)
+
+    def test_a_flat_power_spectrum_has_no_bfactor(self):
+        from ..lib.ctfcore import estimate_bfactor_from_power
+        self.assertEqual(
+            estimate_bfactor_from_power(np.ones((512, 512)), 1.0, 30.0, 5.0),
+            0.0)
+
+    def test_a_ridiculous_decay_is_clamped_where_the_prediction_survives(self):
+        from ..lib.ctfcore import estimate_bfactor_from_power, maximum_bfactor
+        cap = maximum_bfactor(1.0, 5.0)
+        # A decay a hundred times steeper than any honest one: the answer is
+        # the cap, and the cap is by construction the decay whose envelope is
+        # still a tenth of its height at the maximum resolution - the
+        # predicted PSD cannot collapse to zero.
+        power = np.exp(-20000.0 * self.squaredFrequency() / 2.0)
+        self.assertAlmostEqual(
+            estimate_bfactor_from_power(power, 1.0, 30.0, 5.0), cap, places=9)
+        self.assertAlmostEqual(float(np.exp(-cap * (1.0 / 5.0) ** 2 / 4.0)),
+                               0.1, places=9)
+
+    def test_the_envelope_is_written_in_angstroms_not_in_pixels(self):
+        from ..lib.ctfcore import Ctf
+        ctf = Ctf(300.0, 2.7, 0.1, 10000.0, 10000.0, 0.0, 30.0, 5.0, -1.0,
+                  2.0, 0.0, 100.0)
+        # 0.09 cycles/pixel at 2 A/pixel is 0.045 1/A: exp(-100*0.045^2/4).
+        self.assertAlmostEqual(
+            float(ctf.envelope(np.array([0.09 ** 2]))[0]),
+            float(np.exp(-100.0 * 0.045 ** 2 / 4.0)), places=12)
+        plain = Ctf(300.0, 2.7, 0.1, 10000.0, 10000.0, 0.0, 30.0, 5.0, -1.0,
+                    2.0)
+        np.testing.assert_array_equal(
+            plain.envelope(np.array([0.0, 0.09 ** 2, 0.25])),
+            np.ones(3), 'the default model must not decay at all')
+
+    def test_the_bfactor_never_touches_the_fit_figures_of_merit(self):
+        from ..lib.ctfcore import Ctf, Spectrum2DComparison
+        rng = np.random.default_rng(3)
+        masked = rng.random((256, 256)).astype(np.float32)
+        ctf = Ctf(300.0, 2.7, 0.1, 12000.0, 12000.0, 0.0, 30.0, 5.0, -1.0, 1.0)
+        damped = ctf.copy()
+        damped.bfactor = np.float32(300.0)
+        comparison = Spectrum2DComparison(masked, ctf)
+        self.assertAlmostEqual(comparison.score(ctf),
+                               comparison.score(damped), places=12,
+                               msg='the fit measures |sin(chi)|; an envelope '
+                                   'must not move its score')
+
+    def test_iciness_says_below_one_when_the_power_decays(self):
+        from ..lib.ctfcore import iciness_of_power
+        squared = self.squaredFrequency(512, 1.35)
+        power = np.exp(-800.0 * squared)
+        self.assertLess(iciness_of_power(power, 1.35), 1.0)
+        # Light up the 3.6-4.0 A ring the way an ice crystal would: the upper
+        # band gains energy and the ratio passes 1.
+        power += 10.0 * np.exp(-((np.sqrt(squared) - 1.0 / 3.8) ** 2) / 0.0002)
+        self.assertGreater(iciness_of_power(power, 1.35), 1.0)
+        # And a pixel too coarse to even hold the 3.6 A ring answers 0.
+        self.assertEqual(iciness_of_power(power, 2.0), 0.0)
+
+    def test_corr13_is_one_for_a_spectrum_that_is_the_squared_ctf(self):
+        from ..lib.ctfcore import Ctf, correlation_first_to_third_zero
+        ctf = Ctf(300.0, 2.7, 0.1, 12000.0, 11000.0, 20.0, 30.0, 5.0, -1.0,
+                  1.0, 0.0, 80.0)
+        size = 256
+        rows, cols = np.mgrid[0:size, 0:size]
+        centre = size // 2
+        i = (cols - centre).astype(np.float64) / size
+        j = (rows - centre).astype(np.float64) / size
+        s2 = i * i + j * j
+        spectrum = ctf.evaluate(s2, np.arctan2(j, i)) ** 2
+        self.assertAlmostEqual(
+            correlation_first_to_third_zero(spectrum, ctf, size), 1.0,
+            places=6)
+
+
+class TestPreviousDefocusRange(unittest.TestCase):
+    """ The neighbourhood restriction of the program (hermes_ctf_estimation.
+    defocus_search_range): a previous guess narrows the search, the global
+    range still bounds it, and a useless guess changes nothing. """
+
+    @staticmethod
+    def args(**overrides):
+        from types import SimpleNamespace
+        values = dict(min_defocus=5000.0, max_defocus=50000.0,
+                      defocus_window=1000.0)
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    def test_without_a_guess_the_global_range_stands(self):
+        from ..bin.hermes_ctf_estimation import defocus_search_range
+        self.assertEqual(
+            defocus_search_range({}, self.args()), (5000.0, 50000.0, False))
+        half = {'previousDefocus1': 9000.0}  # a pair, not one number
+        self.assertEqual(
+            defocus_search_range(half, self.args()), (5000.0, 50000.0, False))
+        self.assertEqual(
+            defocus_search_range({'previousDefocus1': 9000.0,
+                                  'previousDefocus2': 8600.0},
+                                 self.args(defocus_window=0.0)),
+            (5000.0, 50000.0, False),
+            'window 0 means the protocol asked for no restriction at all')
+
+    def test_the_guess_narrows_and_the_global_range_bounds(self):
+        from ..bin.hermes_ctf_estimation import defocus_search_range
+        self.assertEqual(
+            defocus_search_range({'previousDefocus1': 8978.0,
+                                  'previousDefocus2': 8656.0}, self.args()),
+            (7656.0, 9978.0, True))
+        # The lower edge of the neighbourhood falls off the global range: the
+        # range wins there, the guess still narrows the other side.
+        self.assertEqual(
+            defocus_search_range({'previousDefocus1': 5200.0,
+                                  'previousDefocus2': 5100.0}, self.args()),
+            (5000.0, 6200.0, True))
+        # A guess completely outside the global range leaves no neighbourhood
+        # standing: the global range is the answer, unrestricted.
+        self.assertEqual(
+            defocus_search_range({'previousDefocus1': 60000.0,
+                                  'previousDefocus2': 59500.0}, self.args()),
+            (5000.0, 50000.0, False))
 
 
 if __name__ == '__main__':

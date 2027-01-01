@@ -421,3 +421,31 @@
   params) pair it decorates - and ScipionWeb runs the very same wizard
   headlessly and shows its dialog on the web, because it recognises the
   dialog by its class (CtfDialog) rather than by the plugin that opened it.
+* The CTF estimation now reports xmipp's quality numbers, and a B-factor of its
+  own. The effective B-factor (exp(-B s^2 / 4), A^2) is read off the raw power
+  spectrum after the fit - the log of its radial mean against the squared
+  frequency - so it never moves the defoci, which stay ctffind's to the last
+  digit, nor the reported resolution: it only changes what the model predicts.
+  It is clamped to the value whose envelope still reaches a tenth of its height
+  at the maximum resolution, which is what keeps the predicted PSD from
+  collapsing to zero. The SetOfCTF is now a set of HermesCTFModel (hermes/
+  objects.py), the pwem model extended with the four numbers as small-letter
+  fields: bfactor (its default 0 meaning no decay),
+  envelopeResolution (where the envelope has dropped to a tenth - xmipp's 10 %
+  resolution criterion), corr13 (the correlation of the fitted spectrum with
+  the squared damped CTF between the first and the third CTF zero, xmipp's
+  ctfCritCorr13) and iciness (the 4.0-3.6 over 4.4-4.0 A energy ratio of the
+  power, xmipp's evaluateIceness: below 1 when the power decays as a
+  crystal-free micrograph's should, above 1 when something at 4 A refuses to).
+  The |CTF| quadrant of the diagnostic PSD is drawn with the decay. The whole
+  estimation is optional ("Estimate the B-factor?", default on).
+* The CTF estimation can start from another algorithm's guess, the way xmipp's
+  did: pointing "Previous CTF estimation" at a SetOfCTF (Gctf, ctffind, an
+  earlier pass of this same protocol) makes every micrograph whose defocus that
+  set measured search the neighbourhood of the guess ("Defocus neighbourhood
+  (A)") instead of the full range - a guess is a hint about where to look, so
+  the global limits still bound it, and micrographs the previous set does not
+  know or could not measure keep the full range. Micrographs are matched by
+  file name, the pair is converted from the EMX to the ctffind convention on
+  its way into the manifest, and each micrograph's json records the range it
+  was actually searched over.

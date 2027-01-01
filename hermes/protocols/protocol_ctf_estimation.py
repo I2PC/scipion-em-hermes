@@ -59,10 +59,11 @@ import pyworkflow.protocol.constants as cons
 from pyworkflow.protocol.constants import STEPS_PARALLEL, LEVEL_ADVANCED
 import pyworkflow.protocol.params as params
 from pyworkflow.utils import makePath
-from pwem.objects import CTFModel, SetOfCTF
+from pwem.objects import SetOfCTF
 from pwem.protocols import ProtMicrographs
 
 from .. import Plugin
+from ..objects import HermesCTFModel
 from ..lib.constants import (CTF_DIR, CTF_FILE_PATTERN, CTF_PSD_FILE_PATTERN,
                              CTF_WRONG_DEFOCUS, CTF_WRONG_DEFOCUS_V,
                              DEFAULT_CTF_BATCH_SIZE)
@@ -178,6 +179,30 @@ class HermesProtCtfEstimation(HermesStreamingBase, ProtStreamingBase,
                        label='Tolerated astigmatism (A)',
                        help='Astigmatism values much larger than this are '
                             'penalised during the search.')
+        group.addParam('previousCtf', params.PointerParam, default=None,
+                       allowsNull=True, pointerClass='SetOfCTF',
+                       expertLevel=LEVEL_ADVANCED,
+                       label='Previous CTF estimation',
+                       help='A SetOfCTF to take an initial defocus guess from '
+                            '- another algorithm (Gctf, ctffind, a previous '
+                            'pass of this protocol) that has already measured '
+                            'these micrographs. Micrographs are matched by '
+                            'file name; when one has a guess, the defocus '
+                            'search is restricted to the neighbourhood given '
+                            'below instead of the full range above, which is '
+                            'both faster and immune to the coarse scan '
+                            'landing in a wrong basin. Micrographs the '
+                            'previous set does not know (or could not '
+                            'measure) keep the full range.')
+        group.addParam('defocusNeighborhood', params.FloatParam,
+                       default=2000.0, validators=[params.Positive],
+                       condition='previousCtf',
+                       expertLevel=LEVEL_ADVANCED,
+                       label='Defocus neighbourhood (A)',
+                       help='The defocus search of a micrograph with a '
+                            'previous guess runs from the smaller guessed '
+                            'defocus minus this window to the larger one plus '
+                            'it, always kept inside the global range above.')
         form.addSection(label='Phase shift')
         form.addParam('findPhaseShift', params.BooleanParam, default=False,
                       label='Find additional phase shift?',
@@ -201,6 +226,24 @@ class HermesProtCtfEstimation(HermesStreamingBase, ProtStreamingBase,
                            'micrograph. The CTF model points at the spectrum '
                            'whenever it exists, so turning this off leaves the '
                            'CTF viewer of Scipion with nothing to show.')
+        form.addParam('estimateBfactor', params.BooleanParam, default=True,
+                      expertLevel=LEVEL_ADVANCED,
+                      label='Estimate the B-factor?',
+                      help='Read the effective B-factor of every micrograph '
+                           'off its power spectrum, as an exponential decay '
+                           'exp(-B s^2 / 4) of the CTF, and store it on the '
+                           'CTF model together with the resolution at which '
+                           'that envelope drops to a tenth of its height, the '
+                           'correlation of the fit between the first and the '
+                           'third CTF zero and the iciness (the 4.0-3.6 over '
+                           '4.4-4.0 A energy ratio, below 1 when the power '
+                           'decays). The B-factor is measured after the fit '
+                           'and never moves the defoci: it only changes what '
+                           'the model predicts, and the diagnostic spectrum '
+                           'is drawn with the decay. It is clamped so that '
+                           'the envelope cannot fall below a tenth before '
+                           'the maximum resolution, which keeps the predicted '
+                           'spectrum from collapsing to zero.')
 
         self._defineStreamingParams(form)
 
@@ -339,6 +382,12 @@ class HermesProtCtfEstimation(HermesStreamingBase, ProtStreamingBase,
         # program runs at a time (see _insertBatchSteps). "8 threads" therefore
         # means "8 micrographs at once", about 8 times faster.
         args += ' --threads %d' % self._ctfThreads()
+
+        if not self.estimateBfactor.get():
+            args += ' --no-estimate-bfactor'
+
+        if self.previousCtf.get() is not None:
+            args += ' --defocus-window %.6f' % self.defocusNeighborhood.get()
 
         self.info('Estimating the CTF of %d micrograph(s).' % len(pending))
         try:
@@ -698,7 +747,10 @@ class HermesProtCtfEstimation(HermesStreamingBase, ProtStreamingBase,
         The name is the one of the base's _getOutputStream convention; this
         protocol has a single output, so it goes unused.
         """
-        ctfs = SetOfCTF(filename=self._getPath(CTF_DB))
+        # The hermes model, not the bare pwem one: it carries the B-factor
+        # and the three quality numbers of the estimation (hermes.objects).
+        ctfs = SetOfCTF(filename=self._getPath(CTF_DB),
+                        itemType=HermesCTFModel)
         ctfs.copyInfo(self.inputMicrographs.get())
         # The relation to the micrographs, so that a CTF can be found by the
         # micrograph it belongs to and not only by iterating the set.
@@ -727,7 +779,14 @@ class HermesProtCtfEstimation(HermesStreamingBase, ProtStreamingBase,
         defocusV = float(payload.get('defocus2', CTF_WRONG_DEFOCUS_V))
         error = payload.get('error')
 
-        ctfModel = CTFModel()
+        ctfModel = HermesCTFModel()
+        # The B-factor belongs to the model itself (it decays the CTF the
+        # downstream protocols evaluate), and its default is 0: no decay.
+        # The four numbers are set on every model, failures included - their
+        # zero says "nothing was measured", which the defocus markers of a
+        # failed model say just as well, and the first object stored decides
+        # the columns of the whole set.
+        ctfModel.setBfactor(max(0.0, float(payload.get('bfactor', 0.0))))
 
         if error or defocusU < 0.0 or defocusV < 0.0:
             ctfModel.setDefocusU(CTF_WRONG_DEFOCUS)
@@ -747,6 +806,22 @@ class HermesProtCtfEstimation(HermesStreamingBase, ProtStreamingBase,
 
             if resolution > 0.0:
                 ctfModel.setResolution(resolution)
+
+            # The quality numbers of the estimation, xmipp's set: the
+            # resolution at which the B-factor envelope has dropped to a
+            # tenth, the correlation of the fit between the first and the
+            # third CTF zero, and the iciness (below 1 when the power
+            # decays, above 1 when something at 4 A does not).
+            ctfModel.setEnvelopeResolution(
+                max(0.0, float(payload.get('envelopeResolution', 0.0))))
+            ctfModel.setCorr13(float(payload.get('corr13', 0.0)))
+            # -1 is the estimator's "the ring could not be measured", which
+            # the default 0 of the field already says; anything else is a
+            # real ratio.
+            iciness = float(payload.get('iciness', 0.0))
+
+            if iciness >= 0.0:
+                ctfModel.setIciness(iciness)
 
             # radians here, degrees in Scipion, and left unset when zero so that
             # hasPhaseShift() keeps meaning "this dataset has phase contrast".
@@ -805,6 +880,11 @@ class HermesProtCtfEstimation(HermesStreamingBase, ProtStreamingBase,
 
         with self._lock:
             micrographs = self._openInputSet()
+            # Read under the same lock as the input: the previous set is
+            # another sqlite, but the streaming thread may be reading a set
+            # of this protocol at this very moment, and the conversion below
+            # walks the whole of it.
+            previous = self._previousDefoci()
 
             for micId in micIds:
                 mic = micrographs.getItem('id', micId)
@@ -825,10 +905,21 @@ class HermesProtCtfEstimation(HermesStreamingBase, ProtStreamingBase,
                     self.failedIds.add(micId)
                     continue
 
-                entries.append({'id': int(micId),
-                                'name': os.path.basename(fileName),
-                                'path': fileName,
-                                'pixelSize': self.samplingRate})
+                entry = {'id': int(micId),
+                         'name': os.path.basename(fileName),
+                         'path': fileName,
+                         'pixelSize': self.samplingRate}
+
+                # The guess travels with the micrograph: the program knows
+                # nothing about sets, it just sees a defocus pair to stay
+                # near, in its own convention (defocus1 >= defocus2).
+                guess = previous.get(os.path.basename(fileName))
+
+                if guess is not None:
+                    entry['previousDefocus1'] = guess[0]
+                    entry['previousDefocus2'] = guess[1]
+
+                entries.append(entry)
 
         if not entries:
             return None
@@ -841,6 +932,53 @@ class HermesProtCtfEstimation(HermesStreamingBase, ProtStreamingBase,
             json.dump({'micrographs': entries}, handle, indent=1)
 
         return manifestFn
+
+    def _previousDefoci(self):
+        """ The previous SetOfCTF, as {micrograph file name: (defocus1,
+        defocus2)} in ctffind's convention (defocus1 >= defocus2, Angstroms).
+
+        The set stores the EMX convention (U the larger, angle in [0, 180));
+        the pair is ordered here rather than trusted to be standardised, and
+        the azimuth is not needed at all: it is only the defocus search that
+        the guess restricts, ctffind's mirror trick still finds the direction.
+        A micrograph the previous estimation could not measure (negative
+        defocus markers) is as unknown as one it never saw.
+        """
+        previous = {}
+        ctfSet = self.previousCtf.get()
+
+        if ctfSet is None:
+            return previous
+
+        # A closed set will not change during the run, and re-walking all of
+        # it for every batch of a large dataset is pure repetition. An open
+        # one is still growing (the other algorithm is streaming), so it is
+        # read afresh each time.
+        cache = getattr(self, '_previousDefociCache', None)
+
+        if cache is not None and not ctfSet.isStreamOpen():
+            return cache
+
+        for ctfModel in ctfSet:
+            mic = ctfModel.getMicrograph()
+
+            if mic is None or not mic.getFileName():
+                continue
+
+            defocusU = ctfModel.getDefocusU()
+            defocusV = ctfModel.getDefocusV()
+
+            if defocusU <= 0.0 or defocusV <= 0.0:
+                continue
+
+            previous[os.path.basename(mic.getFileName())] = (
+                (defocusU, defocusV) if defocusU >= defocusV
+                else (defocusV, defocusU))
+
+        if not ctfSet.isStreamOpen():
+            self._previousDefociCache = previous
+
+        return previous
 
     # ------------------------------ HELPERS ---------------------------------
     @staticmethod

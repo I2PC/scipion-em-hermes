@@ -102,6 +102,13 @@ def build_parser():
                         help='highest defocus of the search, in A')
     parser.add_argument('--defocus-step', type=float, default=100.0,
                         help='step of the coarse defocus scan, in A')
+    parser.add_argument('--defocus-window', type=float, default=0.0,
+                        help='when a micrograph of the manifest carries a '
+                             'previousDefocus pair, its search runs from the '
+                             'smaller guess minus this window to the larger '
+                             'guess plus it, kept inside --min/--max-defocus '
+                             '(default: %(default)s, which ignores the '
+                             'guesses)')
     parser.add_argument('--astig-tolerance', type=float, default=-1.0,
                         help='tolerated astigmatism in A; negative means no '
                              'restraint, which is ctffind\'s own convention')
@@ -116,6 +123,14 @@ def build_parser():
     parser.add_argument('--write-psd', action='store_true',
                         help='also write the diagnostic spectrum and the 1D '
                              'curves of every micrograph')
+    parser.add_argument('--estimate-bfactor', action='store_true', default=True,
+                        help='read the effective B-factor off the power '
+                             'spectrum and report it with its envelope '
+                             'resolution, the 1st-to-3rd-zero correlation and '
+                             'the iciness (default: on)')
+    parser.add_argument('--no-estimate-bfactor', dest='estimate_bfactor',
+                        action='store_false',
+                        help='skip the B-factor and its three quality numbers')
     parser.add_argument('--threads', type=int, default=1,
                         help='estimate this many micrographs at once, one per '
                              'worker process (default: %(default)s). Each '
@@ -202,6 +217,30 @@ def write_diagnostics(output_dir, item, result):
         pass
 
 
+def defocus_search_range(item, args):
+    """ The defocus range this micrograph is searched over: the global one, or
+    the neighbourhood of a previous guess when the manifest carries one.
+
+    A guess is a hint about where to look, not a constraint on what is
+    possible, so the neighbourhood is always cut by the global limits; and a
+    neighbourhood the global range has made empty (a guess far outside it) is
+    no neighbourhood at all, and the global range stands. Returns
+    ``(low, high, restricted)``.
+    """
+    guess1 = item.get('previousDefocus1')
+    guess2 = item.get('previousDefocus2')
+
+    if guess1 is None or guess2 is None or args.defocus_window <= 0.0:
+        return args.min_defocus, args.max_defocus, False
+
+    low = max(args.min_defocus, min(guess1, guess2) - args.defocus_window)
+    high = min(args.max_defocus, max(guess1, guess2) + args.defocus_window)
+
+    if high <= low:
+        return args.min_defocus, args.max_defocus, False
+    return low, high, True
+
+
 def estimate_one(item, args):
     """ Estimate one micrograph and write its json. Never raises. """
     started = time.time()
@@ -210,16 +249,25 @@ def estimate_one(item, args):
     try:
         image = read_micrograph(path)
         pixel_size = pixel_size_of(path, item.get('pixelSize'), args.pixel_size)
+
+        # A micrograph may come with a defocus measured by another algorithm
+        # (the protocol puts it in the manifest from a previous SetOfCTF).
+        min_defocus, max_defocus, restricted = defocus_search_range(item, args)
+
+        if restricted:
+            payload['defocusSearchRange'] = [min_defocus, max_defocus]
+
         result = estimate_ctf(
             image, pixel_size, args.voltage, args.cs, args.amp_contrast,
             box_size=args.box_size, min_resolution=args.min_res,
-            max_resolution=args.max_res, min_defocus=args.min_defocus,
-            max_defocus=args.max_defocus, defocus_step=args.defocus_step,
+            max_resolution=args.max_res, min_defocus=min_defocus,
+            max_defocus=max_defocus, defocus_step=args.defocus_step,
             astigmatism_tolerance=args.astig_tolerance,
             find_phase_shift=args.phase_shift,
             min_phase_shift=args.min_phase_shift,
             max_phase_shift=args.max_phase_shift,
             phase_shift_step=args.phase_shift_step,
+            estimate_bfactor=args.estimate_bfactor,
             return_diagnostics=args.write_psd)
         payload.update({
             'defocus1': result['defocus1'],
@@ -230,6 +278,10 @@ def estimate_one(item, args):
             'resolution': result['resolution'],
             'pixelSizeForFitting': result['pixelSizeForFitting'],
             'usedPixelSize': pixel_size,
+            'bfactor': result['bfactor'],
+            'envelopeResolution': result['envelopeResolution'],
+            'corr13': result['corr13'],
+            'iciness': result['iciness'],
             'error': None,
         })
         if args.write_psd:
@@ -237,11 +289,15 @@ def estimate_one(item, args):
     except CtfError as error:
         payload.update({'defocus1': -999.0, 'defocus2': -1.0, 'azimuth': -999.0,
                         'phaseShift': 0.0, 'crossCorrelation': -999.0,
-                        'resolution': -999.0, 'error': str(error)})
+                        'resolution': -999.0, 'bfactor': -999.0,
+                        'envelopeResolution': -999.0, 'corr13': -999.0,
+                        'iciness': -999.0, 'error': str(error)})
     except Exception as error:  # a broken file must not sink the block
         payload.update({'defocus1': -999.0, 'defocus2': -1.0, 'azimuth': -999.0,
                         'phaseShift': 0.0, 'crossCorrelation': -999.0,
-                        'resolution': -999.0,
+                        'resolution': -999.0, 'bfactor': -999.0,
+                        'envelopeResolution': -999.0, 'corr13': -999.0,
+                        'iciness': -999.0,
                         'error': '%s: %s' % (type(error).__name__, error),
                         'traceback': traceback.format_exc()})
     payload['seconds'] = round(time.time() - started, 3)
