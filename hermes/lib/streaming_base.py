@@ -58,6 +58,34 @@ class HermesStreamingBase:
         """ The short tick a closed input is polled on (CLOSED_SET_WAIT). """
         time.sleep(self.CLOSED_SET_WAIT)
 
+    # -------------------------- STEP PERSISTENCE -----------------------------
+    # The streaming generator is a thread outside the executor, and
+    # pyworkflow persists steps without a lock: the generator writes a new
+    # step to the run's steps database while the executor records the start
+    # or the end of another step in the same one, and sqlite answers
+    # "Recursive use of cursors not allowed" for the two threads stepping
+    # one connection. The protocols here already share a lock for their
+    # sets; the steps go through the same lock, which makes the steps
+    # database belong to one thread at a time. The lock is reentrant, and
+    # no guarded call waits for a step to finish, so no path holds it
+    # across the thing another thread needs from it.
+
+    def _insertFunctionStep(self, func, *funcArgs, **kwargs):
+        with self._lock:
+            return super()._insertFunctionStep(func, *funcArgs, **kwargs)
+
+    def updateSteps(self):
+        with self._lock:
+            super().updateSteps()
+
+    def _stepStarted(self, step):
+        with self._lock:
+            super()._stepStarted(step)
+
+    def _stepFinished(self, step):
+        with self._lock:
+            return super()._stepFinished(step)
+
     # ------------------------------ INPUT -----------------------------------
     def _streamingMustStop(self):
         """ True when the generator has to abandon its polling loop.

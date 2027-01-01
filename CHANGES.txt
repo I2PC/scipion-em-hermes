@@ -546,3 +546,30 @@
   of micrographs are really two - the discarded one shares its name with
   the accepted one in the xmipp protocol, and everything written to it
   lands in the accepted set.
+* Load reduction protocol (HermesProtLoadReduction): thins an arriving stream
+  when the protocols downstream cannot keep up with it in real time. A
+  percentage of the incoming entries is discarded - 0, 5, 10 ... 95 %, that
+  is k out of every 20 - with the Bresenham rule (the entry p of the stream
+  is dropped when (p * k) % 20 < k), so the drops fall evenly through the
+  stream instead of clumping at the end of every twentieth, and a Continue
+  drops the same entries again without remembering anything: the position
+  of an entry in the stream decides alone. It takes a set of any kind (the
+  pointer accepts EMSet) and copies the survivors to an output set of the
+  same kind, carrying over the properties a copy of the items does not
+  carry: the sampling rate, the acquisition, the frames range and - most
+  important for movies - the gain and dark references, without which the
+  surviving movies would be corrected against nothing. The output set is
+  built from the native class of the input: under the web the input is a
+  runtime wrapper that spoofs the name and the module of the native class
+  and needs a mapper factory only its own loaded instance has, so the class
+  comes from its _postgresqlNativeSetClass, and the walk of the bases is
+  only the fallback for the dynamic subclasses pyworkflow makes.
+* The steps of the streaming protocols are written under the protocol lock.
+  pyworkflow persists its steps without one, and the generator thread of a
+  streaming protocol inserts steps while the executor writes the started
+  and finished of the steps running: two writers on the same sqlite
+  connection, and the run died with "Recursive use of cursors not allowed"
+  as soon as the two overlapped, which a stream that arrives fast makes
+  happen. HermesStreamingBase wraps the insert, the update and the two step
+  callbacks, so every protocol that streams is covered and not only the one
+  that found it.
