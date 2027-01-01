@@ -595,3 +595,19 @@
   since the input may still change in the editor and an empty set, a
   stream that has received nothing yet, is still an input - and promises
   nothing until one is.
+
+* CTF estimation viewer (HermesProtCtfEstimationViewer), which watches the
+  estimation and the consensus alike: the CTFs of the run as a table with
+  every number of the estimation (the defoci with their ratio and angle, the
+  resolutions - fit, envelope, astigmatism, consensus - the B factor,
+  corr13, iciness and the CTF margin), a defocus U-V scatter and a histogram
+  of each of those numbers, and - for one micrograph - its image, its PSD
+  and the 1D radial fit: the background subtracted spectrum of the avrot
+  file against the CTF the model predicts (ctfcore's -sin(chi) with the B
+  factor envelope, averaged over the astigmatism angles and scaled onto the
+  power by least squares), with the resolution limits marked where they
+  fall inside the data. It is a viewer of the plugin, so it appears next to
+  the classic CTF viewer in Analyze Result, and the web renders it: the
+  table through Scipion's own metadata view, the plots as figures, and the
+  images from the run directory - whose paths a project stores relative to
+  itself, which the viewer resolves before asking for them.
