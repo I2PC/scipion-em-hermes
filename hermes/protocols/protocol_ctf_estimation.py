@@ -782,7 +782,7 @@ class HermesProtCtfEstimation(HermesStreamingBase, ProtStreamingBase,
         ctfModel = HermesCTFModel()
         # The B-factor belongs to the model itself (it decays the CTF the
         # downstream protocols evaluate), and its default is 0: no decay.
-        # The four numbers are set on every model, failures included - their
+        # The six numbers are set on every model, failures included - their
         # zero says "nothing was measured", which the defocus markers of a
         # failed model say just as well, and the first object stored decides
         # the columns of the whole set.
@@ -814,6 +814,11 @@ class HermesProtCtfEstimation(HermesStreamingBase, ProtStreamingBase,
             # decays, above 1 when something at 4 A does not).
             ctfModel.setEnvelopeResolution(
                 max(0.0, float(payload.get('envelopeResolution', 0.0))))
+            # The resolution at which the astigmatism (the defocus spread
+            # between the two axes) has averaged the ring pattern down to a
+            # tenth: 0 when the defocus is circular, so it never filters.
+            ctfModel.setAstigmatismResolution(
+                max(0.0, float(payload.get('astigmatismResolution', 0.0))))
             ctfModel.setCorr13(float(payload.get('corr13', 0.0)))
             # -1 is the estimator's "the ring could not be measured", which
             # the default 0 of the field already says; anything else is a
@@ -822,6 +827,11 @@ class HermesProtCtfEstimation(HermesStreamingBase, ProtStreamingBase,
 
             if iciness >= 0.0:
                 ctfModel.setIciness(iciness)
+
+            # xmipp's CTF margin: how far the first CTF minimum sits above
+            # the first zero, in noise sigmas. 0 means "not measured".
+            ctfModel.setCtfMargin(
+                max(0.0, float(payload.get('ctfMargin', 0.0))))
 
             # radians here, degrees in Scipion, and left unset when zero so that
             # hasPhaseShift() keeps meaning "this dataset has phase contrast".
@@ -864,6 +874,30 @@ class HermesProtCtfEstimation(HermesStreamingBase, ProtStreamingBase,
         except ValueError as error:
             self.error('Could not read %s: %s' % (path, error))
             return None
+
+    def _scanResults(self):
+        """ The payloads as they live on disk, for a summary rendered over
+        a reloaded protocol - the run's own dict died with its process. """
+        results = {}
+        path = self._getCtfPath()
+
+        if os.path.isdir(path):
+            for fileName in os.listdir(path):
+                if not fileName.startswith('micrograph_') \
+                        or not fileName.endswith('.json'):
+                    continue
+
+                try:
+                    micId = int(fileName[len('micrograph_'):-len('.json')])
+                except ValueError:
+                    continue
+
+                payload = self._readCtfResult(micId)
+
+                if payload is not None:
+                    results[micId] = payload
+
+        return results
 
     # ------------------------------ MANIFEST --------------------------------
     def _writeManifest(self, micIds):
@@ -993,20 +1027,32 @@ class HermesProtCtfEstimation(HermesStreamingBase, ProtStreamingBase,
 
     # ------------------------------- INFO -----------------------------------
     def _summary(self):
-        """ The three numbers that say what this run measured. """
-        if not self.estimatedCount:
+        """ The three numbers that say what this run measured.
+
+        Counted from the payload jsons when the run's own results are gone:
+        the summary is rendered by whoever asks - the desktop after a
+        reopen, the web inside a child process that loads the protocol
+        afresh - and only the form parameters survive a reload, never the
+        runtime counters. The files next to the run are the memory. """
+        results = self.results or self._scanResults()
+
+        if not results:
             return ['No micrograph has been estimated yet.']
 
         scores = [float(payload.get('crossCorrelation', 0.0))
-                  for payload in self.results.values()
+                  for payload in results.values()
                   if not payload.get('error')]
         resolutions = [float(payload.get('resolution', 0.0))
-                       for payload in self.results.values()
+                       for payload in results.values()
                        if not payload.get('error')
                        and payload.get('resolution', 0.0) > 0.0]
+        estimated = (self.estimatedCount if self.results else len(results))
+        failed = (self.failedCount if self.results
+                  else sum(1 for payload in results.values()
+                           if payload.get('error')))
 
         summary = ['%d micrograph(s) estimated, %d not measurable.'
-                   % (self.estimatedCount, self.failedCount)]
+                   % (estimated, failed)]
 
         if scores:
             summary.append('Cross-correlation of the fit: %.3f on average, '

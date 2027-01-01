@@ -299,6 +299,16 @@ class TestCtfEstimation(BaseTest):
                     ctfModel.getEnvelopeResolution(), 0.0,
                     'a decaying model must say where it stops')
 
+        # The summary over a protocol loaded afresh (what the web renders
+        # in a child process): the runtime counters are zeros there, and
+        # the payloads next to the run are the memory it must read instead.
+        prot.results = {}
+        prot.estimatedCount = 0
+        prot.failedCount = 0
+        summary = '\n'.join(prot._summary())
+        self.assertIn('%d micrograph(s) estimated' % N_MICS, summary)
+        self.assertNotIn('No micrograph has been estimated', summary)
+
     # --------------------------------- the guess ----------------------------
     def test_a_previous_estimation_restricts_the_search(self):
         """ The xmipp trick: a second pass starts from the defoci another

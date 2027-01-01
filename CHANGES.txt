@@ -429,7 +429,7 @@
   It is clamped to the value whose envelope still reaches a tenth of its height
   at the maximum resolution, which is what keeps the predicted PSD from
   collapsing to zero. The SetOfCTF is now a set of HermesCTFModel (hermes/
-  objects.py), the pwem model extended with the four numbers as small-letter
+  objects.py), the pwem model extended with the quality numbers as small-letter
   fields: bfactor (its default 0 meaning no decay),
   envelopeResolution (where the envelope has dropped to a tenth - xmipp's 10 %
   resolution criterion), corr13 (the correlation of the fitted spectrum with
@@ -449,3 +449,74 @@
   file name, the pair is converted from the EMX to the ctffind convention on
   its way into the manifest, and each micrograph's json records the range it
   was actually searched over.
+* Two more numbers join the model, both resolutions of the same question -
+  what the estimation is really worth. astigmatismResolution is the resolution
+  limit the astigmatism itself imposes: the azimuthal average of the CTF is
+  -J0(pi lambda deltaD s^2) sin(...) - the Bessel factor folds the cos(2 phi)
+  in - so the astigmatism multiplies every ring of the averaged curve the 1D
+  search fits by J0, and the frequency where that factor first falls to a
+  tenth (the same 10 % convention as the envelope resolution) is sqrt(pi
+  lambda deltaD / 2.22). It depends only on the defocus difference: 1000 A of
+  astigmatism costs every micrograph the same ~5 A at 300 kV, whether the
+  defocus is 5000 A or 20000 A. ctfMargin is xmipp's ctfCritCtfMargin,
+  computed here rather than by a separate sort program: the power spectrum is
+  enhanced the way xmipp_ctf_enhance_psd does (log10(1+PSD), a 3x3 median, a
+  1-99 % clip, z-scored against the pure-noise annulus at 0.405-0.45
+  cycles/pixel) and then sampled along 181 directions at the theoretical first
+  CTF zero (pure noise) and first Thon ring after it (noise + signal); the
+  margin is their mean difference in sigmas of the zero ring. Below ~1 the
+  first oscillation is not distinguishable from the scatter of the noise and
+  the defocus rests on nothing; astigmatism and contamination inflate the zero
+  ring and drive it down, which makes it a fit criterion, not a contrast one.
+  The two deliberate departures from the C (the band floor anchored to the
+  micrograph's own first zero, and 0 rather than 1000 as the not-measured
+  sentinel) are documented at the function.
+* CTF consensus protocol (HermesProtCtfConsensus): which of those estimations
+  deserve to reach the reconstruction, decided as they arrive. Streaming and
+  blocked like the rest of the plugin - one judged batch per step, the verdict
+  of every CTF a small json so a Continue judges only what is left - and it
+  reads any SetOfCTF, from hermes or ctffind, Gctf or xmipp, splitting it with
+  its micrographs into accepted and discarded pairs. The criteria and their
+  defaults follow what a first pass over any dataset should use: the defocus
+  in the range the acquisition planned (4000-40000 A); the three definitions
+  of the resolution hermes reports - the resolution of the fit, the resolution
+  of the B-factor envelope, and the resolution the astigmatism above allows -
+  all three filtered by default at 5 A, since each says something the others
+  do not; and the astigmatism measured the sensible way, as the ratio of the
+  first CTF zero along the two axes (max 1.1), which is exactly the relative
+  statement a defocus difference is not - 1000 A at 5000 A defocus moves the
+  first zero 10 %, the same 1000 A at 20000 A barely moves it (xmipp's
+  ctfCritfirstZeroRatio is the same idea). The astigmatism resolution is its
+  absolute complement - at high defocus the ratio is lenient and this is not,
+  at low defocus the other way round - which is why both are on. The margin
+  and the iciness filter are off by default and read "if present": from the
+  hermes fields or the _xmipp_ attributes, and a CTF that carries neither
+  passes - absence is not evidence of guilt, as in the xmipp consensus.
+  Discarded CTFs are disabled and carry the reason in their comment; the run
+  summary reports the rejection reasons as xmipp's does, one line per
+  criterion with the CTFs it discarded.
+* The consensus can also be with a SECOND estimation of the same micrographs,
+  as in xmipp's consensus mode: a secondary SetOfCTF is matched to the input
+  by micrograph file name, and every CTF is compared with its counterpart -
+  the two agree while their phases stay 90 degrees apart, and the resolution
+  at which they stop agreeing (xmipp's errorMaxFreqCTFs2D, ported to the
+  plugin's own Ctf) must reach the minimum asked, 5 A by default - the same
+  figure as the other resolutions, for a second estimation that only agrees
+  down to 5 A is confirming a CTF nobody could have measured better. Two
+  independent estimations that diverge early are a CTF that was not really
+  measured. The secondary set may still be arriving: a CTF is judged when its
+  match arrives, or when the secondary set closes - and the micrographs the
+  second estimation does not cover are discarded for it, the one criterion
+  where an absence is evidence. The resolution of the agreement is recorded
+  on the model (the consensusResolution field), and the defocus of the kept
+  CTFs can be the mean of the two estimations - the defoci averaged, the
+  astigmatism angle with the circular mean (170 and 10 average to 0), the
+  phase shift when both carry one - exactly xmipp's averageDefocus; the
+  judgement itself always runs on the primary's own defocus.
+* The summaries of the ctf protocols are counted from what survives a reload
+  of the protocol - the output sets and the jsons of the run - and not from
+  runtime counters. A protocol persists only its form parameters: the web
+  renders the Summary tab in a child process that loads the protocol afresh,
+  and a summary reading the counters of the run saw them at zero and said
+  "No CTF has been judged yet" over a finished run that had just accepted 24
+  micrographs. xmipp's summaries read their outputs for exactly this reason.

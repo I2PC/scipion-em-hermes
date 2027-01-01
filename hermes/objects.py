@@ -33,11 +33,11 @@ from pwem.objects import CTFModel
 
 
 class HermesCTFModel(CTFModel):
-    """ A CTF model plus the four numbers of the hermes estimation.
+    """ A CTF model plus the seven numbers of the hermes estimation.
 
-    pwem's CTFModel has no place for them (xmipp, which computes all four,
-    keeps them in its own star files and never brings them to Scipion), and
-    they belong in the SetOfCTF - in small letters:
+    pwem's CTFModel has no place for them (xmipp, which computes most of
+    them, keeps them in its own star files and never brings them to
+    Scipion), and they belong in the SetOfCTF - in small letters:
 
     ``bfactor``
         the effective decay of the CTF, ``exp(-B s^2 / 4)`` with ``s`` in
@@ -46,6 +46,13 @@ class HermesCTFModel(CTFModel):
     ``envelopeResolution``
         the resolution at which that envelope has dropped to a tenth of its
         height - xmipp's resolution criterion. 0 when there is no decay.
+    ``astigmatismResolution``
+        the resolution at which the astigmatism alone has faded the Thon
+        rings of the radially averaged CTF to a tenth of their height:
+        averaging the CTF over azimuth folds its cos(2 phi) into a Bessel
+        factor, J0(pi lambda deltaD s^2), and this is where that factor
+        first falls to a tenth of its maximum. 0 for a circular defocus:
+        no astigmatism, no limit.
     ``corr13``
         the correlation of the fitted spectrum with the squared CTF between
         the first and the third CTF zero (xmipp's ``ctfCritCorr13``).
@@ -54,6 +61,20 @@ class HermesCTFModel(CTFModel):
         power (xmipp's ``evaluateIceness``): below 1 when the power decays as
         a crystal-free micrograph's should, above 1 when something at 4 A
         refuses to.
+    ``ctfMargin``
+        how much the first Thon ring stands above the noise, in z-scores of
+        the enhanced power spectrum (xmipp's ``ctfCritCtfMargin``): the mean,
+        over direction, of the enhanced PSD at the first Thon ring minus the
+        one at the first CTF zero, divided by the standard deviation of the
+        zero ring.  Below 1 the first oscillation is not distinguishable
+        from the scatter of the noise; xmipp's consensus keeps CTFs above
+        1.5.
+    ``consensusResolution``
+        the resolution at which this CTF and a second independent
+        estimation of the same micrograph diverge by 90 degrees in phase
+        (xmipp's consensus resolution, ``errorMaxFreqCTFs2D``): small when
+        the two agree down to high resolution, large when they disagree
+        early.  0 when no second estimation was compared against.
 
     They are fields rather than free labels for a storage reason: the sqlite
     mapper builds the columns of the set from the first object it is shown,
@@ -74,6 +95,11 @@ class HermesCTFModel(CTFModel):
                                 'help': 'Resolution at which the envelope of '
                                         'the B-factor dropped to a tenth '
                                         '(0: no decay)'},
+        '_astigmatismResolution': {
+            'type': 'Float', 'units': 'A', 'default': '0',
+            'help': 'Resolution at which the astigmatism has faded the Thon '
+                    'rings of the averaged CTF to a tenth of their height '
+                    '(0: circular defocus, no limit)'},
         '_corr13': {'type': 'Float', 'default': '0',
                     'help': 'Correlation of the fitted spectrum with the '
                             'squared CTF between the first and the third '
@@ -82,14 +108,32 @@ class HermesCTFModel(CTFModel):
                      'help': 'Energy ratio of the 4.0-3.6 A ring over the '
                              '4.4-4.0 A one of the power (below 1 when the '
                              'power decays, above 1 when there is ice)'},
+        '_ctfMargin': {'type': 'Float', 'default': '0',
+                       'help': 'How much the first Thon ring stands above '
+                               'the angular scatter of the noise at the '
+                               'first CTF zero, in z-scores of the enhanced '
+                               'PSD (xmipp\'s ctfCritCtfMargin; 0: not '
+                               'measured)'},
+        '_consensusResolution': {'type': 'Float', 'units': 'A',
+                                 'default': '0',
+                                 'help': 'Resolution at which this CTF and a '
+                                         'second estimation of the same '
+                                         'micrograph diverge by 90 degrees '
+                                         'in phase (0: no second estimation '
+                                         'compared)'},
     })
 
     def __init__(self, **kwargs):
         CTFModel.__init__(self, **kwargs)
         self._bfactor = Float(kwargs.get('bfactor', 0.0))
         self._envelopeResolution = Float(kwargs.get('envelopeResolution', 0.0))
+        self._astigmatismResolution = Float(
+            kwargs.get('astigmatismResolution', 0.0))
         self._corr13 = Float(kwargs.get('corr13', 0.0))
         self._iciness = Float(kwargs.get('iciness', 0.0))
+        self._ctfMargin = Float(kwargs.get('ctfMargin', 0.0))
+        self._consensusResolution = Float(
+            kwargs.get('consensusResolution', 0.0))
 
     # -- bfactor ---------------------------------------------------------------
     def getBfactor(self):
@@ -110,6 +154,16 @@ class HermesCTFModel(CTFModel):
     envelopeResolution = property(getEnvelopeResolution,
                                   setEnvelopeResolution)
 
+    # -- astigmatism resolution ----------------------------------------------------
+    def getAstigmatismResolution(self):
+        return self._astigmatismResolution.get()
+
+    def setAstigmatismResolution(self, value):
+        self._astigmatismResolution.set(value)
+
+    astigmatismResolution = property(getAstigmatismResolution,
+                                     setAstigmatismResolution)
+
     # -- corr13 -------------------------------------------------------------------
     def getCorr13(self):
         return self._corr13.get()
@@ -127,3 +181,22 @@ class HermesCTFModel(CTFModel):
         self._iciness.set(value)
 
     iciness = property(getIciness, setIciness)
+
+    # -- ctf margin -----------------------------------------------------------------
+    def getCtfMargin(self):
+        return self._ctfMargin.get()
+
+    def setCtfMargin(self, value):
+        self._ctfMargin.set(value)
+
+    ctfMargin = property(getCtfMargin, setCtfMargin)
+
+    # -- consensus resolution ---------------------------------------------------------
+    def getConsensusResolution(self):
+        return self._consensusResolution.get()
+
+    def setConsensusResolution(self, value):
+        self._consensusResolution.set(value)
+
+    consensusResolution = property(getConsensusResolution,
+                                   setConsensusResolution)

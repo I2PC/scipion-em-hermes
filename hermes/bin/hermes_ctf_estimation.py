@@ -280,8 +280,10 @@ def estimate_one(item, args):
             'usedPixelSize': pixel_size,
             'bfactor': result['bfactor'],
             'envelopeResolution': result['envelopeResolution'],
+            'astigmatismResolution': result['astigmatismResolution'],
             'corr13': result['corr13'],
             'iciness': result['iciness'],
+            'ctfMargin': result['ctfMargin'],
             'error': None,
         })
         if args.write_psd:
@@ -291,13 +293,16 @@ def estimate_one(item, args):
                         'phaseShift': 0.0, 'crossCorrelation': -999.0,
                         'resolution': -999.0, 'bfactor': -999.0,
                         'envelopeResolution': -999.0, 'corr13': -999.0,
-                        'iciness': -999.0, 'error': str(error)})
+                        'iciness': -999.0,
+                        'astigmatismResolution': -999.0, 'ctfMargin': -999.0,
+                        'error': str(error)})
     except Exception as error:  # a broken file must not sink the block
         payload.update({'defocus1': -999.0, 'defocus2': -1.0, 'azimuth': -999.0,
                         'phaseShift': 0.0, 'crossCorrelation': -999.0,
                         'resolution': -999.0, 'bfactor': -999.0,
                         'envelopeResolution': -999.0, 'corr13': -999.0,
                         'iciness': -999.0,
+                        'astigmatismResolution': -999.0, 'ctfMargin': -999.0,
                         'error': '%s: %s' % (type(error).__name__, error),
                         'traceback': traceback.format_exc()})
     payload['seconds'] = round(time.time() - started, 3)

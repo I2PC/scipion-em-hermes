@@ -694,6 +694,114 @@ def envelope_resolution_angstroms(bfactor):
     return float(np.sqrt(bfactor / (4.0 * np.log(10.0))))
 
 
+def _j0(x):
+    """ J0 by its defining series.  The crossing this module needs sits in
+    the first lobe, where the series converges in a handful of terms, and
+    staying inside numpy is what the plugin's dependency list asks for. """
+    total, term, q = 1.0, 1.0, (0.5 * x) ** 2
+
+    for k in range(1, 60):
+        term *= -q / float(k * k)
+        total += term
+        if abs(term) < 1.0e-15 * abs(total):
+            break
+    return total
+
+
+def _first_j0_tenth():
+    """ The first frequency at which J0 has fallen to a tenth of its maximum.
+    In the first lobe J0 only goes down, from 1 to its first zero at
+    2.4048, so a bisection there finds it for good. """
+    lo, hi = 0.0, 2.4048
+
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+
+        if _j0(mid) > 0.1:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+_J0_TENTH = _first_j0_tenth()
+
+
+def astigmatism_resolution_angstroms(delta_defocus_angstroms,
+                                     wavelength_angstroms):
+    """ The resolution at which the astigmatism alone has faded the Thon rings
+    of the radially averaged CTF to a tenth of their height.
+
+    Averaging the CTF over azimuth folds the cos(2 phi) of the astigmatism
+    into a Bessel factor: the azimuthal average of ``-sin(a + b cos 2phi)``
+    is exactly ``-J0(b) sin(a)``, ``a`` the phase of the circular CTF at the
+    mean defocus and ``b = pi lambda deltaD s^2``.  Astigmatism therefore
+    multiplies the whole ring pattern of the averaged curve - the curve the
+    1D search fits - by J0, and the frequency at which that factor first
+    falls to a tenth of its maximum (the 10 % convention of the envelope
+    resolution) is where the astigmatism has limited the resolution.
+
+    0.0 when the defocus is circular: no astigmatism, no limit, the same
+    "no value" sentinel the envelope resolution uses.
+    """
+    delta = abs(float(delta_defocus_angstroms))
+    wavelength = float(wavelength_angstroms)
+
+    if delta <= 1.0e-6 or wavelength <= 0.0:
+        return 0.0
+    # b(s) = pi * lambda * delta * s^2; s in 1/A when lambda is in 1/A
+    # (the wavelength in A, so) and delta in A; the resolution is 1/s where
+    # b has first reached _J0_TENTH.
+    return float(np.sqrt(np.pi * wavelength * delta / _J0_TENTH))
+
+
+def consensus_resolution_angstroms(ctf1, ctf2, x_dim=256):
+    """ The resolution at which two CTF models' phases diverge by 90 degrees.
+
+    The port of xmipp's ``errorMaxFreqCTFs2D`` (ctf.cpp): over a square
+    ``x_dim x x_dim`` of the 2D frequency plane the two CTFs' wave aberration
+    functions are compared pixel by pixel, and the pixels where the phase
+    difference is below 90 degrees are counted. The count is normalised by
+    the area of the inscribed disk (``pi*x_dim^2/4``) and multiplied by the
+    Nyquist frequency - the heuristic assumes the region of agreement is a
+    disk centred on the optical axis, so the number is the effective
+    frequency out to which the two CTFs still agree - and inverted to a
+    resolution in Angstroms.
+
+    Small means the two estimations agree well down to high resolution (for
+    identical CTFs it reaches the Nyquist, ``2*pixel_size``); large means
+    they diverge early.  ``inf`` when they disagree at the very centre (the
+    xmipp sentinel for an uncomputable consensus is 9999, the effect is the
+    same: the criterion discards).  The shared terms (wavelength, Cs,
+    amplitude contrast, the constant phase) cancel in the difference, so
+    only what the two estimations actually disagree on - defocus, astigmatism,
+    phase shift - is measured.
+    """
+    n = int(x_dim)
+    pixel_size = float(ctf1.pixel_size)
+    max_frequency = 0.5 / pixel_size  # Nyquist, in cycles/A
+    index = np.arange(n, dtype=np.float64)
+    signed = np.where(index <= n // 2, index, index - n)
+    fx = signed / n  # digital frequencies, -1/2 to 1/2, cycles/pixel
+    fy = signed / n
+    grid_x, grid_y = np.meshgrid(fx, fy)
+    s2 = grid_x * grid_x + grid_y * grid_y
+    azimuth = np.arctan2(grid_y, grid_x)
+    phase1 = ctf1.phase_shift_given_squared_frequency_and_azimuth(s2, azimuth)
+    phase2 = ctf2.phase_shift_given_squared_frequency_and_azimuth(s2, azimuth)
+    agreeing = int((np.abs(phase2 - phase1) < np.pi / 2).sum())
+    disk = np.pi * n * n / 4.0
+
+    if agreeing > disk:
+        effective_frequency = max_frequency
+    else:
+        effective_frequency = agreeing * max_frequency / disk
+        if effective_frequency <= 0.0:
+            return float('inf')
+
+    return 1.0 / effective_frequency
+
+
 def estimate_bfactor_from_power(power, pixel_size, min_resolution,
                                 max_resolution):
     """ The effective B-factor of a power spectrum, in A^2.
@@ -832,6 +940,220 @@ def correlation_first_to_third_zero(spectrum, ctf, box_size):
         return 0.0
     return float(((values * model).mean() - value_mean * model_mean)
                  / (value_sigma * model_sigma))
+
+
+def ctf_margin(psd, ctf, box_size):
+    """ How much the first Thon ring stands above the noise, xmipp's
+    ``ctfCritCtfMargin``.
+
+    The power spectrum is enhanced the way ``xmipp_ctf_enhance_psd`` does
+    - ``log10(1 + PSD)``, a 3x3 median, a 1%-99% clip, a z-score whose
+    reference is the outer annulus at 0.405-0.45 cycles/pixel (pure noise),
+    everything outside 0.405 zeroed - and the margin is measured on it,
+    the way ``ProgPSDSort::processImage`` does (ctf_sort_psds.cpp): along
+    181 directions of the half-circle, the enhanced PSD is sampled
+    bilinearly at the first CTF zero (CTF = 0: pure noise) and at the first
+    Thon ring after it (|CTF| = 1: noise + signal), and
+
+    ``margin = mean(ring - zero) / std(zero)``
+
+    over the directions.  A margin of 1.5 says the first ring stands one
+    and a half angular standard deviations of the zero ring above that
+    ring; below 1 the first oscillation is not distinguishable from the
+    scatter of the noise, and the defocus fit rests on nothing.  Astigmatic
+    and contaminated micrographs inflate the zero ring's angular scatter
+    and drive the margin down, which is what makes it a *fit* criterion
+    and not a *contrast* one.
+
+    Two deliberate differences from the C, both because the C was written
+    for PSDs at a resampled 3-4 A/pixel and hermes measures at the native
+    ~1 A/pixel:
+
+    * the C's enhancement band is fixed at 0.02-0.2 cycles/pixel with a
+      0.01 floor, written for PSDs resampled to 3-4 A/pixel.  At a native
+      ~1 A/pixel the first zero of a realistic defocus (5-50 kA at 300 kV)
+      sits at 0.03-0.10 cycles/pixel, above that floor, so the C's value
+      would serve here too; the floor is nevertheless anchored to the
+      micrograph's own first zero - 60 % of the innermost one, never above
+      the C's 0.01 - which only bites for the pathological defoci whose
+      zero would otherwise fall inside the zeroed centre.
+    * the sentinel for a degenerate measurement is 0 (the hermes
+      convention for "not measured", the default of the model field)
+      rather than the C's 1000.
+
+    The pure CTF (no envelope) of this very model locates the zero and the
+    ring, so the margin agrees with what the fit itself saw.
+    """
+    psd = np.asarray(psd, dtype=np.float64)
+    size = int(box_size)
+    centre = size // 2
+    ps = float(ctf.pixel_size)
+
+    # The innermost first zero, at the largest defocus, in cycles/pixel.
+    zero_inner = float(np.sqrt(
+        ctf.return_squared_spatial_frequency_of_a_zero(
+            1, np.float32(float(ctf.astigmatism_azimuth)))))
+
+    # The first ring inside the ice blob: the margin would measure the
+    # blob, not a Thon ring.
+    if zero_inner < 0.006:
+        return 0.0
+
+    # -- the enhancement ------------------------------------------------------
+    # log10(1 + x): the high-frequency noise of a power spectrum is
+    # log-normal, and the log is what makes it a stationary background to
+    # z-score against.
+    z = np.log10(1.0 + np.maximum(psd, 0.0))
+    # The 3x3 median, the single-pixel outliers: the 5th-smallest of the
+    # 9 neighbours, clamped at the edges.
+    padded = np.pad(z, 1, mode='edge')
+    shifted = np.stack([padded[di:di + size, dj:dj + size]
+                        for di in (0, 1, 2) for dj in (0, 1, 2)], axis=0)
+    z = np.partition(shifted, 4, axis=0)[4]
+    # reject_outliers(PSD, 2): the 1%-99% clip.
+    z = np.clip(z, *np.percentile(z, (1.0, 99.0)))
+
+    # The reference annulus, at 0.405-0.45 cycles/pixel: pure noise, the
+    # same 0.81-0.9 of the Nyquist the C uses.
+    rows, cols = np.mgrid[0:size, 0:size]
+    i = (cols - centre).astype(np.float64) / float(size)
+    j = (rows - centre).astype(np.float64) / float(size)
+    w = np.sqrt(i * i + j * j)
+    reference = (w >= 0.405) & (w < 0.45)
+
+    if not np.any(reference):
+        return 0.0
+
+    z_mean = float(z[reference].mean())
+    z_std = float(z[reference].std())
+
+    if z_std <= 1.0e-12:
+        return 0.0
+
+    z = (z - z_mean) / z_std
+    # The kept band: the C's 0.405 upper bound, the floor anchored to the
+    # micrograph's own first zero.
+    floor = min(0.01, 0.6 * zero_inner)
+    z[(w < floor) | (w >= 0.405)] = 0.0
+
+    # -- the sampling, over the directions ------------------------------------
+    # The pure CTF of the model, along each direction: -sin(chi), no
+    # envelope.  The zero is the first sign change (refined by linear
+    # interpolation, as the C's lookFor does) and the ring the first
+    # extremum after it.
+    n_directions = 181
+    alpha = np.deg2rad(np.arange(n_directions, dtype=np.float64))
+    cos_a = np.cos(alpha)
+    sin_a = np.sin(alpha)
+    defocus = np.array([
+        float(ctf.defocus_given_azimuth(a)) for a in alpha])
+
+    w_max = 1.0 / (2.0 * ps)
+    n_steps = 4000
+    w = np.linspace(0.0, w_max, n_steps)
+
+    def pure_ctf(direction):
+        chi = ctf.phase_shift_given_squared_frequency_and_defocus(
+            w * w, np.float32(defocus[direction]))
+        return -np.sin(chi)
+
+    zeros = np.zeros(n_directions)
+    rings = np.zeros(n_directions)
+
+    for d in range(n_directions):
+        c = pure_ctf(d)
+        # The first sign change.
+        change = np.where((c[:-1] < 0.0) & (c[1:] >= 0.0)
+                          | ((c[:-1] > 0.0) & (c[1:] <= 0.0)))[0]
+
+        if change.size == 0:
+            zeros[d] = 0.0
+            rings[d] = 0.0
+            continue
+
+        k = int(change[0])
+        zeros[d] = w[k] + (w[k + 1] - w[k]) * abs(c[k]) / abs(c[k] - c[k + 1])
+        # The first extremum after the zero: the CTF's local minimum or
+        # maximum, the |CTF| = 1 of the first Thon ring past the zero.
+        tail = c[k + 1:]
+        if tail.size < 3:
+            rings[d] = 0.0
+            continue
+        extreme = np.where((tail[1:-1] < tail[:-2]) & (tail[1:-1] <= tail[2:])
+                           | ((tail[1:-1] > tail[:-2])
+                              & (tail[1:-1] >= tail[2:])))[0]
+
+        if extreme.size == 0:
+            rings[d] = 0.0
+            continue
+
+        # extreme[0] indexes tail[1:-1], so the extremum sits at
+        # extreme[0] + 1 within the tail, and k + 1 more in the full curve.
+        base = k + 1 + int(extreme[0]) + 1
+
+        if base + 1 >= n_steps:
+            # An extremum on the last grid point: nothing to the right to
+            # take the parabola from.
+            rings[d] = w[base]
+            continue
+
+        # A parabolic step on the extremum, the C backs off one step.
+        a_, b_, c_ = c[base - 1], c[base], c[base + 1]
+        denom = (a_ - 2.0 * b_ + c_)
+
+        if abs(denom) > 1e-12:
+            shift = 0.5 * (a_ - c_) / denom
+        else:
+            shift = 0.0
+        rings[d] = w[min(max(base + int(round(shift)), 0), n_steps - 1)]
+
+    valid = (zeros > 0.0) & (rings > 0.0) & (rings > zeros)
+
+    if np.count_nonzero(valid) < 16:
+        return 0.0
+
+    def sample(at):
+        """ The enhanced PSD, bilinear, at ``at`` pixels from the centre,
+        0 outside the box. """
+        x = centre + at * cos_a[valid] * float(size)
+        y = centre + at * sin_a[valid] * float(size)
+        x0 = np.floor(x).astype(np.int64)
+        y0 = np.floor(y).astype(np.int64)
+        fx = x - x0
+        fy = y - y0
+        inside = ((x0 >= 0) & (x0 < size - 1) & (y0 >= 0) & (y0 < size - 1)
+                  & (x0 + 1 < size) & (y0 + 1 < size))
+        out = np.zeros(x.size)
+
+        if np.any(inside):
+            xi, yi, fxi, fyi = (x0[inside], y0[inside], fx[inside],
+                                fy[inside])
+            out[inside] = ((1 - fxi) * (1 - fyi) * z[yi, xi]
+                           + fxi * (1 - fyi) * z[yi, xi + 1]
+                           + (1 - fxi) * fyi * z[yi + 1, xi]
+                           + fxi * fyi * z[yi + 1, xi + 1])
+
+        return out
+
+    zero_values = sample(zeros[valid])
+    ring_values = sample(rings[valid])
+
+    # A sample that fell in the zeroed centre (a direction whose zero or
+    # ring is below the floor) is a 0 of the mask, not a measurement.
+    both = (zero_values != 0.0) | (ring_values != 0.0)
+
+    if np.count_nonzero(both) < 16:
+        return 0.0
+
+    zero_values = zero_values[both]
+    ring_values = ring_values[both]
+    zero_mean = float(zero_values.mean())
+    zero_std = float(np.sqrt(abs((zero_values ** 2).mean()
+                                 - zero_mean * zero_mean)))
+
+    if zero_std <= 1.0e-6:
+        return 0.0
+    return float((ring_values - zero_values).mean() / zero_std)
 
 
 def _savgol_centre(points_x, points_y, width=7, order=2):
@@ -1500,8 +1822,12 @@ def estimate_ctf(micrograph, pixel_size, voltage_kv, cs_mm, amplitude_contrast,
         "pixelsInFit": comparison_2d.number_of_values,
         "bfactor": bfactor,
         "envelopeResolution": envelope_resolution_angstroms(bfactor),
+        "astigmatismResolution": astigmatism_resolution_angstroms(
+            abs(float(ctf.defocus_1) * ps - float(ctf.defocus_2) * ps),
+            wavelength_angstroms(voltage_kv)),
         "corr13": correlation_first_to_third_zero(spectrum, ctf, int(box_size)),
         "iciness": iciness_of_power(raw_power, ps),
+        "ctfMargin": ctf_margin(raw_power, ctf, int(box_size)),
     }
     if return_diagnostics:
         result.update({"spectrum": spectrum, "maskedSpectrum": masked,
