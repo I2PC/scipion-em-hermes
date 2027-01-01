@@ -1243,20 +1243,8 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
             except OSError:
                 pass
 
-    def _absolute(self, path):
-        """ A file name of the project as the child process will understand
-        it.
-
-        A set may hold its files relative to the project directory, and the
-        program is launched from somewhere else.
-        """
-        if os.path.isabs(path):
-            return path
-
-        project = getattr(self, '_project', None)
-
-        return os.path.join(project.getPath(),
-                            path) if project is not None else path
+    # _absolute comes from HermesStreamingBase: every protocol that hands a
+    # path of the project to its program resolves it the same way.
 
     # ---------------------------- OUTPUT SET ---------------------------------
     def _createOutputSet(self, outputName=None):
@@ -1311,6 +1299,15 @@ class HermesProtExtractParticles(HermesStreamingBase, ProtStreamingBase,
     # ------------------------------ INFO functions ---------------------------
     def _validate(self):
         errors = super()._validate()
+
+        # The streaming generator and the executor each hold a thread for the
+        # whole run: below three there is no worker left to cut blocks, and the
+        # run does not fail but hangs with the generator blocking the executor.
+        if self.numberOfThreads.get() < 3:
+            errors.append('Please assign at least 3 Scipion threads (in the '
+                          'Parallelization section): one is held by the '
+                          'streaming generator and another by the executor, '
+                          'the rest cut blocks.')
 
         if self.inputCoordinates.get() is None:
             return errors

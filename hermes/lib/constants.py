@@ -108,6 +108,34 @@ DOSE_FILE_PATTERN = 'movie_%06d.json'
 WARNING_FILE = 'WARNING.TXT'
 
 # ---------------------------------------------------------------------------
+# Results of the CTF estimation binary (relative to the protocol extra dir)
+# ---------------------------------------------------------------------------
+CTF_DIR = 'ctf'
+#: one json per micrograph, the contract between the program and the protocol:
+#: the files are the authority on what was measured, which is what lets a
+#: Continue, a restart and a crash land on the same output. Named by id and not
+#: by the micrograph file name, so that two micrographs of a set sharing a name
+#: cannot answer for each other.
+CTF_FILE_PATTERN = 'micrograph_%06d.json'
+#: the diagnostic spectrum, named as the cisTEM plugin names its own so that a
+#: viewer written for one finds the other's.
+CTF_PSD_FILE_PATTERN = 'micrograph_%06d_ctf.mrc'
+#: the 1D curves, named as ctffind names its own.
+CTF_AVROT_FILE_PATTERN = 'micrograph_%06d_ctf_avrot.txt'
+#: micrographs per call of the program. One estimation takes about a second, so
+#: the Scipion bookkeeping of a step costs about as much as the work; the limit
+#: is how long a user waits for the first results in streaming.
+DEFAULT_CTF_BATCH_SIZE = 25
+#: what a micrograph whose CTF could not be estimated gets, in the defocus pair,
+#: the astigmatism angle, the fit quality and the resolution. It is the marker
+#: xmipp uses too, so a CTF set of hermes and one of xmipp mean the same thing to
+#: everything downstream.
+CTF_WRONG_DEFOCUS = -999.0
+#: the second defocus of a failed one, which is what keeps U >= V true of the
+#: pair even when neither is a measurement.
+CTF_WRONG_DEFOCUS_V = -1.0
+
+# ---------------------------------------------------------------------------
 # Metadata added to the output movies (same labels as the xmipp protocol, so
 # existing viewers, reports and star conversions keep working)
 # ---------------------------------------------------------------------------

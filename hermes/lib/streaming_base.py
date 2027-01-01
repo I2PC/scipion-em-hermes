@@ -30,6 +30,7 @@
  output sides together. What stays in each protocol is what only it can
  know: what a poll does with the new items, and when the run is over.
 """
+import os
 import time
 from os.path import exists, getsize
 
@@ -202,6 +203,21 @@ class HermesStreamingBase:
                                      watermarkAttr, terminalConsistent)
 
         return newIds, terminalConsistent
+
+    # ------------------------------ PATHS -----------------------------------
+    def _absolute(self, path):
+        """ A file name of the project as the child process will understand it.
+
+        A set may hold its files relative to the project directory, and the
+        program is launched from somewhere else.
+        """
+        if os.path.isabs(path):
+            return path
+
+        project = getattr(self, '_project', None)
+
+        return os.path.join(project.getPath(),
+                            path) if project is not None else path
 
     # ------------------------------ ITEMS -----------------------------------
     @staticmethod

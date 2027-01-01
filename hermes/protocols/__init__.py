@@ -10,6 +10,7 @@
 # ******************************************************************************
 
 from .protocol_create_mask3d import HermesProtCreateMask3D
+from .protocol_ctf_estimation import HermesProtCtfEstimation
 from .protocol_extract_particles import HermesProtExtractParticles
 from .protocol_movie_dose_analysis import HermesProtMovieDoseAnalysis
 from .protocol_movie_gain import HermesProtMovieGain

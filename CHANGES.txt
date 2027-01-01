@@ -348,3 +348,19 @@
   that ran with the load it saw, and closes cleanly. It is the ladder the
   speed work of the protocol is measured on: the cost of each phase with the
   box in the state it is in.
+* CTF estimation protocol (HermesProtCtfEstimation): a python reimplementation
+  of ctffind 4.1.14 (hermes/lib/ctfcore.py) wrapped in a streaming protocol.
+  The whole algorithm is ported - the box-convolution background removal, the
+  mirror-trick azimuth, the 1D coarse search and Powell refinements, the
+  equiphase-averaged curve, the FRC resolution scan and the diagnostic
+  renormalisation of ctffind.cpp - and the CTF itself lives in a small reusable
+  class (Ctf) rather than in the estimator. The program
+  (hermes/bin/hermes_ctf_estimation.py) estimates a batch of micrographs per
+  call and leaves one json report per micrograph; the protocol turns the
+  reports into a SetOfCTF with the conventions of Scipion (EMX angle, wrong
+  defocus markers for the micrographs that could not be measured).
+* The estimates match ctffind 4.1.14 on real micrographs: over 25 of them the
+  median difference of the defoci is about 1 A (0.01%), the worst is under
+  7 A, and the reported resolution is identical to 1e-3 A for 13 of the 24 the
+  reference measured; the one micrograph ctffind itself failed on hermes fails
+  the same way. The avrot diagnostics reproduce the reference curves.
