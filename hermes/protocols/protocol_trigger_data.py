@@ -79,6 +79,38 @@ class HermesProtTriggerData(HermesStreamingBase, ProtStreamingBase, EMProtocol):
     _label = 'hermes - trigger data'
     _lastUpdateVersion = VERSION_3_0
 
+    @property
+    def _possibleOutputs(self):
+        """ What this protocol may output, said before it runs: the trigger
+        copies its input set, so the name and the class of the output belong
+        to the input - 'outputMovies' of class SetOfMovies for movies, and so
+        on. In split mode the output is numbered in batches, of which the
+        first is the only one certain to exist. Nothing can be promised
+        before an input is connected, and None says exactly that.
+
+        A property and not the usual class attribute because the name and
+        the class depend on the input; pyworkflow and the web read it through
+        the instance (getPossibleOutputs, the output adapter), and the one
+        class-level reader skips whatever is not a static dict.
+        """
+        inputSet = self.inputImages.get()
+        if inputSet is None:
+            return None
+
+        # Computed from the connected set and not from getOutputName(): that
+        # one caches its answer in an attribute, which is right for a run and
+        # wrong here, where the input may still change and an empty set (a
+        # stream that has not received anything) is still an input.
+        className = inputSet.getClassName()
+        if 'SetOf' not in className:
+            return None
+
+        outputName = 'output%s' % className.split('SetOf')[1]
+        if self.allImages.get() and self.splitImages.get():
+            outputName += '1'
+
+        return {outputName: inputSet.getClass()}
+
     # -------------------------- DEFINE param functions ----------------------
     def _defineParams(self, form):
         form.addSection(label='Input')

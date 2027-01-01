@@ -59,6 +59,9 @@ from ..lib import maskops, symmetries
 #: the program that makes the mask, in hermes/bin
 CREATE_MASK_SCRIPT = 'hermes_create_mask.py'
 
+#: the name of the only output of the protocol
+OUTPUT_MASK = 'outputMask'
+
 #: where the mask comes from
 SOURCE_VOLUME, SOURCE_GEOMETRY = range(2)
 #: what is asked of the volume
@@ -74,6 +77,8 @@ class HermesProtCreateMask3D(EMProtocol):
     """ Create a 3D mask from a volume or from a geometrical shape. """
     _label = 'hermes - create 3d mask'
     _lastUpdateVersion = VERSION_3_0
+
+    _possibleOutputs = {OUTPUT_MASK: VolumeMask}
 
     # -------------------------- DEFINE param functions ----------------------
     def _defineParams(self, form):
@@ -334,7 +339,7 @@ class HermesProtCreateMask3D(EMProtocol):
         mask.setFileName(self.maskFile)
         mask.setSamplingRate(self._getSamplingRate())
 
-        self._defineOutputs(outputMask=mask)
+        self._defineOutputs(**{OUTPUT_MASK: mask})
 
         if self.source == SOURCE_VOLUME:
             # the mask is of that map: it inherits from it, in the sense that a

@@ -583,3 +583,15 @@
   and when they do not agree it says so before anything runs - naming the
   rotation that would fix it, and hermes - movie gain when the orientation
   itself is unknown.
+* Every protocol of the plugin now declares its possible outputs
+  (_possibleOutputs), and a contract test keeps it that way: the label is
+  what lets Scipion - and ScipionWeb - know what a protocol may produce
+  before it has run, and without it the workflow editor can only connect
+  a hermes protocol after its first execution. Create mask was the one
+  that lacked it. Trigger data cannot have a static declaration, because
+  its output is a copy of the input: the name and the class belong to the
+  input ('outputMovies' of SetOfMovies, and the numbered batches in split
+  mode), so it answers from the set that is connected - computed fresh,
+  since the input may still change in the editor and an empty set, a
+  stream that has received nothing yet, is still an input - and promises
+  nothing until one is.

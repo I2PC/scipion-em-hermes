@@ -30,6 +30,7 @@ try:
     import pyworkflow as pw
     from pyworkflow.object import Set
     from pyworkflow.tests import BaseTest, setupTestProject
+    from pwem.objects import SetOfMovies
     from pwem.protocols import ProtImportMovies
 except ImportError:  # pragma: no cover - outside a Scipion installation
     raise unittest.SkipTest('the protocol tests need a Scipion installation')
@@ -376,6 +377,25 @@ class TestTriggerData(BaseTest):
         self.assertTrue(prot.outputParticles.loaded)
         self.assertEqual({1, 2}, persistedIds)
         self.assertEqual(0, batchCount)
+
+    def testPossibleOutputsFollowTheConnectedInput(self):
+        prot = self._newProtocol()
+
+        # Before an input is connected there is nothing to promise, and the
+        # protocol says so instead of inventing an output.
+        self.assertIsNone(prot._possibleOutputs)
+
+        movies = SetOfMovies()
+        prot.inputImages = SimpleNamespace(get=lambda: movies)
+
+        # The trigger copies its input: the name and the class of the output
+        # belong to the input.
+        self.assertEqual({'outputMovies': SetOfMovies}, prot._possibleOutputs)
+
+        # In split mode the output is numbered in batches, and the first is
+        # the only one certain to exist.
+        prot.splitImages.set(True)
+        self.assertEqual({'outputMovies1': SetOfMovies}, prot._possibleOutputs)
 
 
 # --------------------------- INTEGRATION TESTS -------------------------------
