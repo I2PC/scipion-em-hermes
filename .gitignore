@@ -19,3 +19,8 @@ __pycache__/
 #### Coverage (the CI writes coverage.xml for SonarQube Cloud)
 .coverage
 coverage.xml
+
+#### The particle-picking research/ investigation (benchmarks, experiments,
+#### notes) is a scratch effort that lives beside the plugin, not inside it,
+#### and is never to be committed.
+research/
