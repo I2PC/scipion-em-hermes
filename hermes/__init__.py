@@ -48,7 +48,8 @@ _references = ['hermes2026']
 
 #: programs shipped in hermes/bin, used by validateInstallation
 SCRIPTS = ['hermes_dose_analysis.py', 'hermes_movie_gain.py',
-           'hermes_extract_particles.py', 'hermes_create_mask.py']
+           'hermes_extract_particles.py', 'hermes_create_mask.py',
+           'hermes_particle_picking.py']
 
 logger = logging.getLogger('hermes')
 

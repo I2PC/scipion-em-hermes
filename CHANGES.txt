@@ -611,3 +611,197 @@
   table through Scipion's own metadata view, the plots as figures, and the
   images from the run directory - whose paths a project stores relative to
   itself, which the viewer resolves before asking for them.
+
+* Particle picking protocol (HermesProtParticlePicking): unsupervised, streaming,
+  and learning what a particle of this dataset is from a block of micrographs
+  rather than being told. The first micrographsPerBlock (24 by default, labelled
+  "Micrographs to teach the model"; the protocol waits for the block to fill while
+  the input is still streaming, because a model of a partial block is a worse model
+  of the same dataset and cannot be un-taught afterwards, but if the input is closed
+  and holds fewer than the block asks for it teaches with all of them at once and
+  never waits for a block that cannot fill) are handed to the program together and
+  teach it: the diameters that recur across micrographs
+  rather than within one of them, against the flat null a per-scale threshold
+  implies, and a mixture over the shape of a detection (diameter, coherence, local
+  dimension, relative amplitude) whose components are then judged by whether their
+  kind of blob comes back in other micrographs at the same size - not by whether
+  there are many of them, since the most numerous thing in a micrograph is noise,
+  and not by how bright they are, since that is gold. Every micrograph after that
+  block is picked against the model, in the stream, as it arrives. Detection is a
+  scale-normalised Laplacian over a log ladder whose top is derived from the image
+  and not from a guess about the particle, and the threshold at each scale is the
+  level at which phase-randomised noise of the same power spectrum as the
+  micrograph makes a target number of peaks per megapixel - which is what lets an
+  empty micrograph be answered with an empty set rather than with its brightest
+  noise, and what makes the whole thing need no per-dataset tuning.
+* Blob picking protocol (HermesProtParticlePickingBlob): the simple picker, for
+  the case the particle size is already known, as a protocol of its own and not a
+  mode, because it is a different algorithm, not a setting. The size is an
+  IntParam (native pixels) that ALLOWS POINTERS - the Relion/xmipp pattern
+  (relion ProtRelionAutopickLoG.boxSize): typed, it is the diameter; pointed at the
+  output of a previous picking (the cryolo picking of this acquisition being the
+  usual one), pyworkflow resolves the pointer to that set's box size. It is read at
+  step time, so a Continue picks up a size changed since the run started, and a size
+  that is not positive fails at _initialize with a message that says why. The GPU id
+  sits in the General tab (added before the Input section opens), because which card
+  a run lands on is a machine fact known before anything about the detection. The detection
+  looks for blobs of exactly that size at a narrow ladder of three scales around
+  the told one (a size that was measured is right within a few percent, not exact,
+  and the Laplacian amplitude falls off quickly as its scale misses the blob).
+  Nothing is learned: no model, no teaching block, no shape analysis, no
+  dependence on how many particles a micrograph has; a micrograph is picked the
+  moment it is read, and even a block set larger than the whole input publishes
+  the first micrograph while the last is still arriving, which the learning picker
+  cannot do because its first block waits to be taught. The protection against
+  picking noise is the same null as the learning picker: the threshold at the size
+  is calibrated against phase-randomised surrogates of the micrograph's own power
+  spectrum, so a micrograph without blobs of this size is answered with a bounded,
+  small number of points (its calibrated rate), not with its noise. The three
+  output sets are the same nested ladder, cut at the three calibrated rates
+  (the model's opinion is replaced by the middle rate), with the same border rule
+  (no coordinate whose extraction box leaves the micrograph). The extraction box
+  is the told size itself when the user gives none (not 1.5x it): the size usually
+  came from the previous picking's box size (cryolo), whose box IS its extraction
+  box, so matching it keeps the two pickers' outputs extractable at the same box.
+  It runs through the same
+  program with --particle-size, and on the reference micrographs a block of 24
+  picks in ~8 seconds against ~60 of the learning mode, because the cost is three
+  scales and no features instead of a 17-scale ladder with shape descriptors.
+* The null threshold's z-grid reaches down to the mean, not up from z=2. On a small
+  micrograph the permissive candidate pool (calibrated to ~1000 false peaks/Mpx)
+  sits below mean+2std, so a floor of 2.0 starved the pool to a few dozen peaks and
+  capped all three tiers with it - the picker was "losing" most particles even at
+  the largest set for this reason, not for a wrong sigma. The mean is the honest
+  floor (a peak below the noise mean is background, not a false peak), and only the
+  pool gets looser: the strict coordinate tier still lands high on the grid.
+* The learning model's population score now also requires the population to recur
+  across a clear fraction of the teaching micrographs (min_recurrence, which was
+  defined but never applied): the score already rewards recurrence, but a
+  high-contrast noise blip can still clear it, and a population that does not recur
+  is not a particle.
+* Three SetsOfCoordinates, a ladder from permissive to restrictive (outputMiddle
+  ⊆ outputCoordinates and outputRestrictive ⊆ outputMiddle) and all sitting on the
+  strict OPERATING null (50 false peaks/Mpx), so each is a coherent quality tier of
+  the same reasonable peaks rather than the raw candidate pool wearing three names.
+  The names say what each one is, not what order it was produced in: outputCoordinates
+  is the permissive tier (the detector's honest peaks at the publish rate, the largest
+  and the one to hand to a consensus), outputMiddle the middle cut (those the model
+  assigned to a particle population, or the middle calibrated rate for the blob
+  picker), and outputRestrictive the definitive estimate, which additionally has to be
+  a particle population at half its full weight or better. The old names (candidates /
+  population / coordinates) were dropped because they read as a pipeline stage rather
+  than a confidence tier, and because the largest set - the one a user actually wants -
+  was called "candidates" and the smallest "coordinates", which is backwards. The
+  1000/Mpx pool the detector builds is the model's fitting substrate and is kept
+  internal - what a user or a consensus protocol is shown is never the noise pool. Two
+  calibrations because the questions differ - what the model should be shown and what
+  should be published. The honest output of an unsupervised picker is the ladder of
+  threshold choices rather than one of them, and a consensus protocol over several
+  pickers combines ladders far better than single answers.
+* Each detection's coordinate is refined against a template before it is published.
+  A template is built by averaging the patches at the detected particles (at the
+  median detected diameter), centred by the 1-D flip trick - correlating the patch
+  against its own vertical and horizontal mirror gives the exact offset that puts the
+  blob in the middle - and the whole micrograph is cross-correlated with it in one
+  FFT; each coordinate then moves to the local peak of that correlation within a few
+  pixels of where the detector put it. It is exact on clean data (it recentres a
+  synthetic blob to its own centre) and it is a no-op below a handful of particles, so
+  a micrograph that has not found enough to trust keeps its raw peaks. On the reference
+  virion dataset it barely moves the median error, because
+  there the base LoG peaks are already ~10 working pixels from truth and the template
+  is built from those same off-centre detections - so it is kept because it can only
+  help where there is signal, not because it rescues a low-SNR dataset.
+* No coordinate is published whose extraction box leaves the micrograph, in any of
+  the three sets: such a coordinate is not a particle found near the border but a
+  particle that cannot be extracted, the box either failing to be cut or being
+  padded, and a padded box teaches the reconstruction a shape that is half
+  particle. The margin is half the box, and the box is 1.5 times the particle
+  diameter the model measured - which the picker knows anyway, since the diameter
+  is what the detector estimates, so nothing has to be told. Applied to the
+  permissive sets as well as the definitive one, since a consensus would otherwise
+  pull the border back in through them.
+* The detection runs at a working pixel size the user chooses (3 A by default) and
+  the coordinates come back in the native pixels of each micrograph, so the output
+  sets are extractable as they stand. The model records the resolution it was
+  taught at, because its sizes are pixels of that resolution, and reusing it
+  (modelRun) at another one is refused rather than silently rescaling every
+  particle it recognises.
+* hermes/bin/hermes_particle_picking.py does the pixel work through runJob, one
+  process per block; the protocol reads metadata and publishes. The two backends
+  are the same code with a different array library handed to it and have been
+  verified to agree to a hundredth of a pixel, so a GPU that cannot allocate falls
+  back to the cpu per micrograph, which is a change of speed and never of result.
+* HermesCoordinate, carrying the score, the measured diameter, the population and
+  the model's weight of every detection: pwem's Coordinate has none of those
+  fields, and a set whose first stored object lacks one cannot have the column at
+  all.
+* The teaching block is chosen to span the defocus range of its candidates, not to
+  be the first that arrived: a particle looks very different at each defocus (its
+  CTF envelope weights different frequencies), so a model taught on one band
+  misjudges the rest. With more candidates than the block asks for, they are
+  ordered by defocus and an even stride across that order is taken, first and last
+  included, so every band of the acquisition is represented; the micrographs not
+  chosen are not dropped, they wait for the apply steps.
+* The detection runs across cores. On the CPU a block is N independent
+  micrographs, so the program detects them in a pool of worker processes (one
+  interpreter per micrograph, since the GIL makes threads the wrong tool for
+  numpy) and the wall clock divides across the cores; on the GPU, a single
+  device, it runs in sequence. The parallelism lives INSIDE the block, not across
+  blocks: the pick steps are chained (each waits for the previous), so only one
+  block runs at a time and the blocks arrive with gaps between them that a
+  block-level split could never fill. The old protocol still divided the cores
+  between blocks (cores / numberOfThreads each), so asking for 8 threads on 12
+  cores gave each block 12/8 = 1 worker and the run used a single CPU - the exact
+  symptom the user measured with top. It now gives the block min(cores,
+  numberOfThreads) workers, so 8 threads means 8 micrographs of the block detected
+  at once, and the teaching block, which runs alone before the model exists, takes
+  the cores to itself. A block of 24 micrographs on this machine goes from ~5
+  minutes to ~80 seconds this way.
+* The scale-space blur and the maximum filter were rewritten as a shared frequency
+  ladder: the micrograph is reflect-padded and Fourier-transformed once and every
+  scale of the ladder is a transfer function over the same spectrum, one batched
+  inverse bringing the whole ladder back (the null's surrogates are stacked and
+  laddered together, and the two threshold calibrations share the ladder); on jax
+  the ladder is one jit. The peak-search maximum filter is a doubling (power-of-
+  two) build, exact and O(log footprint) in the kernel count.
+* Progress is printed to the run log as each stage happens: each micrograph of the
+  teaching block, the model fit, and each micrograph as it is published, with its
+  candidate counts - so a slow run says out loud which stage is slow.
+* The device form parameter gains a GPU id selector, and the default device is the
+  CPU, because for these image sizes the multi-core CPU is the faster of the two and
+  the GPU is a single device that also pays its first compile per block. The GPU id
+  sits in the general Input tab (not buried in the expert Detection options, since
+  which card a dataset runs on is a machine fact known before anything about the
+  detection), shown only when the device is the GPU. Its result is the same to a
+  hundredth of a pixel.
+* The output coordinate sets point at their micrographs through an EXTENDED pointer
+  (a pointer to the protocol, resolving inputMicrographs by name) rather than a
+  direct object pointer, which is what Scipion's developer warning asks for and what
+  a streaming input needs: the extended form re-reads the growing input through the
+  protocol each time instead of pinning the snapshot taken when the set was opened.
+* The program prints, once per block before the slow work, the size of the
+  micrographs and the resolution the detection runs at (native and working
+  dimensions, shrink, and the two threshold rates), and at the end a one-line stage
+  breakdown (detect / model / publish / total seconds), so a run that is slower than
+  expected says which stage to look at instead of making the user time it by hand.
+* POLARITY BUG (fixed): the LoG/DoG operator returned `-gaussian_laplace` and the
+  detector kept its maxima, which detects BRIGHT blobs. Cryo-EM particles are DARK,
+  so on real micrographs the maxima were bright noise, not the particles - the picker
+  was anti-correlated with the truth (measured AUC 0.39 against cryoLO at the current
+  sigma, i.e. worse than chance). The synthetic tests never caught it because they
+  wrote BRIGHT blobs. Fixed: the operator now defaults to dark polarity (particles
+  dark on a brighter background, the cryo-EM convention), a `--polarity` flag and a
+  "Dark particles"/"Bright particles" EnumParam on both pickers select it, and the
+  synthetic blobs are now dark to match reality. With the polarity right the same
+  detector scores AUC 0.61 on the reference virion dataset - real, if modest, signal.
+  This also means the earlier "terrible" results of BOTH pickers were largely this
+  bug, not a hard physical limit.
+* LIMITATION, restated after the polarity fix: two cryoLO-confirmed particles in the
+  same reference micrograph still have pairwise correlation ~0.00 (the same as two
+  random spots) at every working pixel size, so a TEMPLATE/matched-filter built from
+  the particles themselves cannot work here - particles do not look alike. But a BLOB
+  detector does not need them to: it only needs each to be a local dark spot, which
+  they are (LoG AUC 0.61 with the correct polarity). So the honest statement is that
+  LoG picking finds these particles imperfectly (0.61, not cryoLO's pretrained-prior
+  quality), NOT that they are undetectable - the earlier "LoG AUC 0.50, a physical
+  ceiling" reading was the polarity bug measured as if it were physics.

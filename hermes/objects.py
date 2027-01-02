@@ -28,8 +28,8 @@ The outputs of the plugin are the sets and models of pwem wherever pwem has
 them; what lives here are the small extensions of those models with what
 hermes measures and pwem has no field for.
 """
-from pyworkflow.object import Float
-from pwem.objects import CTFModel
+from pyworkflow.object import Float, Integer
+from pwem.objects import CTFModel, Coordinate
 
 
 class HermesCTFModel(CTFModel):
@@ -200,3 +200,79 @@ class HermesCTFModel(CTFModel):
 
     consensusResolution = property(getConsensusResolution,
                                    setConsensusResolution)
+
+
+class HermesCoordinate(Coordinate):
+    """ A picked coordinate plus the numbers the picker measured and pwem's
+    Coordinate has no field for.
+
+    A plain Coordinate carries only the (x, y) and its micrograph. The picking
+    protocol produces three coordinate sets from one run (the final one, the
+    recall-first candidates and the population subset) that a later consensus
+    protocol is expected to combine; to do that it needs, per coordinate, how
+    confident the picker was, what diameter it measured and which population the
+    candidate belongs to. Those are fields, not labels, for the same storage
+    reason as in HermesCTFModel: the sqlite mapper builds the columns of the set
+    from the first object it is shown, and a label carried only by some objects
+    is silently dropped for the others.
+
+    The extraction box is not a per-coordinate field: SetOfCoordinates carries a
+    single _boxSize for the whole set, which is what the extract protocol reads.
+    """
+    _properties = dict(getattr(Coordinate, '_properties', {}))
+    _properties.update({
+        '_score': {'type': 'Float', 'default': '0',
+                   'help': 'Picking score in [0, 1]: the null-calibrated '
+                           'detection significance, down-weighted by the '
+                           'contamination and population penalties. A ranking, '
+                           'not a calibrated probability.'},
+        '_diameter': {'type': 'Float', 'units': 'px', 'default': '0',
+                      'help': 'Estimated particle diameter, in the pixels of '
+                              'the micrograph the coordinate points at.'},
+        '_population': {'type': 'Integer', 'default': '-1',
+                        'help': 'Id of the population this candidate was '
+                                'assigned to (-1: no assignment).'},
+        '_modelScore': {'type': 'Float', 'default': '0',
+                        'help': 'Particle evidence of the population the '
+                                'candidate belongs to (recurrence x size '
+                                'concentration x compactness x isotropy).'},
+    })
+
+    def __init__(self, **kwargs):
+        Coordinate.__init__(self, **kwargs)
+        self._score = Float(kwargs.get('score', 0.0))
+        self._diameter = Float(kwargs.get('diameter', 0.0))
+        self._population = Integer(kwargs.get('population', -1))
+        self._modelScore = Float(kwargs.get('modelScore', 0.0))
+
+    def getScore(self):
+        return self._score.get()
+
+    def setScore(self, value):
+        self._score.set(value)
+
+    score = property(getScore, setScore)
+
+    def getDiameter(self):
+        return self._diameter.get()
+
+    def setDiameter(self, value):
+        self._diameter.set(value)
+
+    diameter = property(getDiameter, setDiameter)
+
+    def getPopulation(self):
+        return self._population.get()
+
+    def setPopulation(self, value):
+        self._population.set(value)
+
+    population = property(getPopulation, setPopulation)
+
+    def getModelScore(self):
+        return self._modelScore.get()
+
+    def setModelScore(self, value):
+        self._modelScore.set(value)
+
+    modelScore = property(getModelScore, setModelScore)

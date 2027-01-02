@@ -93,5 +93,62 @@ class TestPossibleOutputs(unittest.TestCase):
                                                       outputName))
 
 
+class TestMenu(unittest.TestCase):
+    """ Every protocol must be placed in the menu of at least one view of
+    hermes/protocols.conf. ScipionWeb builds its protocol tree (the drawer
+    that Ctrl+F opens) from that file: a protocol missing from it is only
+    reachable through the `All` view, and is invisible to a search inside
+    the working views - which reads as "the protocol does not exist".
+    """
+
+    def _menuProtocolNames(self):
+        import json
+        import os
+        from configparser import ConfigParser
+
+        import hermes
+        confPath = os.path.join(os.path.dirname(hermes.__file__),
+                                'protocols.conf')
+        self.assertTrue(os.path.exists(confPath),
+                        'the plugin menu file %s is missing' % confPath)
+
+        cp = ConfigParser()
+        cp.optionxform = str  # keep case, as pyworkflow does
+        cp.read(confPath)
+        self.assertTrue(cp.has_section('PROTOCOLS'),
+                        '%s has no PROTOCOLS section' % confPath)
+
+        names = set()
+
+        def walk(items):
+            for item in items:
+                if item.get('tag') == 'protocol':
+                    names.add(item['value'])
+                walk(item.get('children', []))
+
+        for view in cp.options('PROTOCOLS'):
+            walk(json.loads(cp.get('PROTOCOLS', view)))
+        return names
+
+    def testEveryProtocolIsInTheMenu(self):
+        inMenu = self._menuProtocolNames()
+        for cls in hermesProtocolClasses():
+            with self.subTest(protocol=cls.__name__):
+                self.assertIn(
+                    cls.__name__, inMenu,
+                    '%s is not placed in hermes/protocols.conf, so it only '
+                    'shows under `All` in ScipionWeb and Ctrl+F does not '
+                    'find it in the working views' % cls.__name__)
+
+    def testTheMenuKnowsOnlyRealProtocols(self):
+        exported = {cls.__name__ for cls in hermesProtocolClasses()}
+        for name in sorted(self._menuProtocolNames()):
+            with self.subTest(protocol=name):
+                self.assertIn(
+                    name, exported,
+                    'hermes/protocols.conf offers %s, which the plugin no '
+                    'longer exports' % name)
+
+
 if __name__ == '__main__':
     unittest.main()

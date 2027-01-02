@@ -235,6 +235,21 @@ DEFAULT_MC_PATCHES = (5, 5)
 DEFAULT_MC_ITERATIONS = 15
 
 
+# ---------------------------------------------------------------- picking ----
+#: extra subdirectory of the run that holds the per-micrograph picking results
+PICK_DIR = 'picking'
+#: one json per micrograph, the contract between the protocol and the binary
+PICK_FILE_PATTERN = 'micrograph_%06d.json'
+#: the model a block teaches and the rest of the stream applies
+PICK_MODEL_FILE = 'picking_model.npz'
+#: how many micrographs teach the model, and how many go to the binary at once.
+#: Twenty-four, in the 20-30 band the method asks for: the model is the recurrence
+#: of a size and a shape ACROSS micrographs, so below ~15 it starts calling one
+#: ice patch characteristic, and above ~30 the first coordinates of a stream are
+#: held back too long to be worth streaming for.
+DEFAULT_PICK_BLOCK_SIZE = 24
+
+
 def doseResultPath(*paths):
     """ Path of the per-movie json result. The protocol passes its extra dir,
     the binary passes --output-dir.
